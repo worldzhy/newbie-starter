@@ -13,9 +13,10 @@
 # (80/443); every other service is reachable only on the internal "nwb"
 # network. Variables are interpolated from .env in this directory, rendered
 # by scripts/render-env.sh: app keys come from the Secrets Manager secret
-# (env.config.json), deployment plumbing (ECR_REPOSITORY_PREFIX / IMAGE_TAG /
-# AWS_REGION) comes from deploy.config.json (ADR-006 C1). Data directories
-# use paths relative to this file's directory — no host literals here.
+# (env.config.json), deployment plumbing (ECR_REPOSITORY_PREFIX /
+# BACKEND_IMAGE_TAG / FRONTEND_IMAGE_TAG / AWS_REGION) comes from
+# deploy.config.json (ADR-006 C1, ADR-080). Data directories use paths relative
+# to this file's directory — no host literals here.
 #
 # UI-less hosts: the frontend is gated behind the "ui" profile and caddy's
 # depends_on marks it `required: false` (compose >= 2.24), so the merged
@@ -51,7 +52,7 @@ services:
       retries: 5
 
   postgres-migrate:
-    image: ${ECR_REPOSITORY_PREFIX}/${APP_NAME}-backend:${IMAGE_TAG}
+    image: ${ECR_REPOSITORY_PREFIX}/${APP_NAME}-backend:${BACKEND_IMAGE_TAG}
     restart: "no"
     env_file:
       - ./.env
@@ -68,7 +69,7 @@ services:
         condition: service_healthy
 
   backend:
-    image: ${ECR_REPOSITORY_PREFIX}/${APP_NAME}-backend:${IMAGE_TAG}
+    image: ${ECR_REPOSITORY_PREFIX}/${APP_NAME}-backend:${BACKEND_IMAGE_TAG}
     restart: unless-stopped
     env_file:
       - ./.env
@@ -96,7 +97,7 @@ services:
         condition: service_healthy
 
   frontend:
-    image: ${ECR_REPOSITORY_PREFIX}/${APP_NAME}-frontend:${IMAGE_TAG}
+    image: ${ECR_REPOSITORY_PREFIX}/${APP_NAME}-frontend:${FRONTEND_IMAGE_TAG}
     restart: unless-stopped
     # UI-less hosts run without the "ui" profile; see the header comment.
     profiles: ["ui"]
