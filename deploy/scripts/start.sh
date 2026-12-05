@@ -42,16 +42,30 @@ extract_deploy_assets "$BACKEND_IMAGE" "$INSTALL_DIR"
 # Render .env + Caddyfile from Secrets Manager.
 "${INSTALL_DIR}/scripts/render-env.sh"
 
-# Frontend may lag the backend publish; pull but do not fail hard.
-docker pull "$FRONTEND_IMAGE" || log "WARNING: ${FRONTEND_IMAGE} not available yet"
+# The UI image is published by its own pipeline (ADR-080), so on a freshly
+# rebuilt environment it may not exist yet. `docker pull` fails here without
+# aborting, and the compose calls below are narrowed to the services whose
+# images are actually available: `compose pull` pulls profile-disabled services
+# too, so a missing UI image would otherwise kill the very first boot.
+ui_available=true
+docker pull "$FRONTEND_IMAGE" || {
+  ui_available=false
+  log "WARNING: ${FRONTEND_IMAGE} not available yet; starting without the UI"
+}
 
 cd "$INSTALL_DIR"
-# Pull only the services this host will actually start. `compose pull` with no
-# arguments also pulls services a profile disables (the UI on a UI-less host),
-# so a not-yet-published frontend image aborts the very first boot even though
-# `up -d` below would never start it (ADR-080: each service is published by its
-# own pipeline, and on a fresh host either pipeline may run first).
-mapfile -t startable < <($COMPOSE config --services)
+startable=()
+while IFS= read -r service; do startable+=("$service"); done < <($COMPOSE config --services)
+if [ "$ui_available" = false ]; then
+  kept=()
+  for service in "${startable[@]}"; do
+    [ "$service" = frontend ] || kept+=("$service")
+  done
+  startable=("${kept[@]}")
+fi
 $COMPOSE pull "${startable[@]}"
-$COMPOSE up -d
+# Naming the services explicitly is what enables the "ui" profile when the
+# frontend is available, so one boot brings up the whole stack; caddy treats
+# the frontend as an optional dependency and starts either way.
+$COMPOSE up -d "${startable[@]}"
 log "stack started"
