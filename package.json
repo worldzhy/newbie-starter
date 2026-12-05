@@ -20,7 +20,7 @@
     "start:dev": "nest start --watch",
     "start:prod": "node dist/src/main.js",
     "test": "node --import tsx --test src/**/*.test.ts",
-    "test:deploy": "bash deploy/test/image-tags.test.sh"
+    "test:deploy": "bash deploy/test/image-tags.test.sh && bash deploy/test/start-boot.test.sh"
   },
   "dependencies": {
     "@devbie/newbie": "^1.21.0",
