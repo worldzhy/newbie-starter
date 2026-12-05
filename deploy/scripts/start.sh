@@ -46,6 +46,12 @@ extract_deploy_assets "$BACKEND_IMAGE" "$INSTALL_DIR"
 docker pull "$FRONTEND_IMAGE" || log "WARNING: ${FRONTEND_IMAGE} not available yet"
 
 cd "$INSTALL_DIR"
-$COMPOSE pull
+# Pull only the services this host will actually start. `compose pull` with no
+# arguments also pulls services a profile disables (the UI on a UI-less host),
+# so a not-yet-published frontend image aborts the very first boot even though
+# `up -d` below would never start it (ADR-080: each service is published by its
+# own pipeline, and on a fresh host either pipeline may run first).
+mapfile -t startable < <($COMPOSE config --services)
+$COMPOSE pull "${startable[@]}"
 $COMPOSE up -d
 log "stack started"
