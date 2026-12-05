@@ -43,7 +43,7 @@
     "rxjs": "^7.8.1"
   },
   "devDependencies": {
-    "@devbie/newbie-cli": "^1.22.0",
+    "@devbie/newbie-cli": "^1.23.0",
     "@devbie/style-guide": "^1.8.0",
     "@nestjs/cli": "^12.0.15",
     "@nestjs/schematics": "^12.0.17",
