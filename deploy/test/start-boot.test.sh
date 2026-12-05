@@ -82,6 +82,15 @@ JSON
   echo "$?"
 }
 
+# 0. The edge must not declare a dependency on the UI. Compose resolves that
+#    dependency (and pulls its image) even when the UI profile is off, which is
+#    what made a UI-less boot impossible.
+if grep -A12 '^  caddy:' "$SCRIPT_DIR/../compose.framework.yml" | grep -q '^      frontend:'; then
+  bad "caddy still depends on the frontend service"
+else
+  ok "edge has no UI dependency"
+fi
+
 # 1. A missing UI image must not abort the first boot.
 status="$(run_start 1)"
 [ "$status" = "0" ] && ok "boot succeeds without the UI image" || bad "boot exit was $status: $(tail -3 "$TMP/start-1.log")"
