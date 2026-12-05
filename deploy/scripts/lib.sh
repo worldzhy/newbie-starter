@@ -5,13 +5,13 @@
 # install root, created once by the operator and never overwritten by
 # deploys. Framework scripts read them and fail fast on anything missing:
 #
-#   deploy.config.json  {"region", "imageTag", "ecrRepositoryPrefix", "appName"}
+#   deploy.config.json  {"region", "backendImageTag", "frontendImageTag", "ecrRepositoryPrefix", "appName"}
 #   env.config.json     {"region", "secretId", "siteDomain", "acmeEmail"}
 #
 # Schema examples use placeholders on purpose: no host literals may appear
 # in framework files.
 
-DEPLOY_CONFIG_SCHEMA='{"region": "<aws-region>", "imageTag": "<image tag, e.g. prod>", "ecrRepositoryPrefix": "<account>.dkr.ecr.<region>.amazonaws.com", "appName": "<app name, e.g. myapp>"}'
+DEPLOY_CONFIG_SCHEMA='{"region": "<aws-region>", "backendImageTag": "<backend image tag, e.g. prod>", "frontendImageTag": "<frontend image tag, e.g. prod>", "ecrRepositoryPrefix": "<account>.dkr.ecr.<region>.amazonaws.com", "appName": "<app name, e.g. myapp>"}'
 ENV_CONFIG_SCHEMA='{"region": "<aws-region>", "secretId": "<stack>/<env>/env", "siteDomain": "<public domain>", "acmeEmail": "<letsencrypt contact>"}'
 
 # die MESSAGE — fail fast with one line of context. Before install_failure_trap
@@ -47,6 +47,21 @@ Expected schema: $schema"
 
 # json_val FILE KEY — echo the (already validated) key's value.
 json_val() { jq -r --arg k "$2" '.[$k] // ""' "$1"; }
+
+# resolve_image_tags CONFIG — export BACKEND_IMAGE_TAG and FRONTEND_IMAGE_TAG
+# from a caller override or CONFIG (ADR-080). Each service resolves only through
+# its own key: there is no shared tag and no fallback to the other service's
+# value, so a missing key fails here instead of deploying a plausible-looking
+# but wrong image. The two repositories are built independently, so one tag
+# never describes both.
+resolve_image_tags() {
+  local config="$1"
+  BACKEND_IMAGE_TAG="${BACKEND_IMAGE_TAG:-$(json_val "$config" backendImageTag)}"
+  FRONTEND_IMAGE_TAG="${FRONTEND_IMAGE_TAG:-$(json_val "$config" frontendImageTag)}"
+  [ -n "$BACKEND_IMAGE_TAG" ] || die "backendImageTag is empty in $config (set it or pass BACKEND_IMAGE_TAG)"
+  [ -n "$FRONTEND_IMAGE_TAG" ] || die "frontendImageTag is empty in $config (set it or pass FRONTEND_IMAGE_TAG)"
+  export BACKEND_IMAGE_TAG FRONTEND_IMAGE_TAG
+}
 
 # compose.application.yml zone markers (ADR-032): the block between them is
 # repository-managed orchestration, refreshed from the image on every deploy;

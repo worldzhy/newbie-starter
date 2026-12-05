@@ -62,6 +62,12 @@ jobs:
       - name: Test
         run: npm test
 
+      # ADR-080: per-service image tag resolution sits on the deployment path.
+      # A regression here silently deploys the wrong image under a plausible
+      # tag, so the contract is gated rather than reviewed by eye.
+      - name: Deploy script behaviour tests
+        run: npm run test:deploy
+
       - name: Build
         run: npm run build
 
@@ -71,7 +77,7 @@ jobs:
       - name: Validate merged compose model
         working-directory: deploy
         run: |
-          printf 'APP_NAME=ci-smoke\nECR_REPOSITORY_PREFIX=placeholder\nIMAGE_TAG=ci\n' > .env
+          printf 'APP_NAME=ci-smoke\nECR_REPOSITORY_PREFIX=placeholder\nBACKEND_IMAGE_TAG=ci\nFRONTEND_IMAGE_TAG=ci\n' > .env
           docker compose -f compose.framework.yml -f compose.modules.yml -f compose.application.yml config --quiet
           COMPOSE_PROFILES=ui docker compose -f compose.framework.yml -f compose.modules.yml -f compose.application.yml config --quiet
           rm .env

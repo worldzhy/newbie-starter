@@ -4,7 +4,7 @@
 # Inputs (ADR-006 — host values live only in the two host config files):
 #   env.config.json     secretId -> AWS Secrets Manager secret holding the
 #                       app env keys; siteDomain/acmeEmail -> Caddyfile render
-#   deploy.config.json  ecrRepositoryPrefix/imageTag/region/appName ->
+#   deploy.config.json  ecrRepositoryPrefix/backendImageTag/frontendImageTag/region/appName ->
 #                       deployment plumbing injected into .env for compose
 #                       interpolation
 # Safe to re-run; never prints secret values.
@@ -17,14 +17,14 @@ ENV_CONFIG="$INSTALL_DIR/env.config.json"
 DEPLOY_CONFIG="$INSTALL_DIR/deploy.config.json"
 
 require_config "$ENV_CONFIG" "$ENV_CONFIG_SCHEMA" region secretId siteDomain acmeEmail
-require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region imageTag ecrRepositoryPrefix appName
+require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region backendImageTag frontendImageTag ecrRepositoryPrefix appName
 
 SECRET_ID="$(json_val "$ENV_CONFIG" secretId)"
 SITE_DOMAIN="$(json_val "$ENV_CONFIG" siteDomain)"
 ACME_EMAIL="$(json_val "$ENV_CONFIG" acmeEmail)"
-# An inherited IMAGE_TAG pins an exact image tag; deploy.sh and start.sh export
-# the tag they pulled so .env and the compose images stay on the same release.
-IMAGE_TAG="${IMAGE_TAG:-$(json_val "$DEPLOY_CONFIG" imageTag)}"
+# Per-service tags (ADR-080): deploy.sh, start.sh and this script resolve the
+# same two values so .env and the compose images stay on the same release.
+resolve_image_tags "$DEPLOY_CONFIG"
 ECR_PREFIX="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
 APP_NAME="$(json_val "$DEPLOY_CONFIG" appName)"
 REGION="$(resolve_region "$DEPLOY_CONFIG")"
@@ -46,11 +46,13 @@ jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' \
 
 # Deployment plumbing injected from deploy.config.json, not the app secret:
 # compose interpolates ${APP_NAME} into the project name and, together with
-# ${ECR_REPOSITORY_PREFIX}/${IMAGE_TAG}, into image refs; ${AWS_REGION} goes
-# into the backup container's S3 region.
+# ${ECR_REPOSITORY_PREFIX}/${BACKEND_IMAGE_TAG} (backend services) or
+# ${ECR_REPOSITORY_PREFIX}/${FRONTEND_IMAGE_TAG}, into image refs; ${AWS_REGION}
+# goes into the backup container's S3 region.
 cat >> "$INSTALL_DIR/.env" <<EOF
 ECR_REPOSITORY_PREFIX=$ECR_PREFIX
-IMAGE_TAG=$IMAGE_TAG
+BACKEND_IMAGE_TAG=$BACKEND_IMAGE_TAG
+FRONTEND_IMAGE_TAG=$FRONTEND_IMAGE_TAG
 AWS_REGION=$REGION
 APP_NAME=$APP_NAME
 EOF

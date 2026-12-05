@@ -7,6 +7,10 @@
 #   deploy.sh backend         # new backend image; postgres-migrate + module migrators run automatically
 #   deploy.sh frontend        # deploy a new frontend image
 #
+# Image tags are per service (ADR-080): backend services resolve through
+# backendImageTag / BACKEND_IMAGE_TAG and frontend through frontendImageTag /
+# FRONTEND_IMAGE_TAG. A shared IMAGE_TAG is not read at all.
+#
 # The exit code is a readiness judgement, not just compose's (ADR-047): every
 # recreated service must be healthy/running (one-shots must exit 0), and any
 # failure prints its own diagnostics instead of a bare exit status.
@@ -16,14 +20,12 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEPLOY_CONFIG="$INSTALL_DIR/deploy.config.json"
-require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region imageTag ecrRepositoryPrefix appName
+require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region backendImageTag frontendImageTag ecrRepositoryPrefix appName
 REGION="$(resolve_region "$DEPLOY_CONFIG")"
-# An inherited IMAGE_TAG pins an exact image tag; prod leaves it unset and the
-# configured tag applies. Export the resolved tag so the child render-env.sh
-# renders the same tag into .env, otherwise compose would pull a different image
-# than BACKEND_IMAGE below.
-IMAGE_TAG="${IMAGE_TAG:-$(json_val "$DEPLOY_CONFIG" imageTag)}"
-export IMAGE_TAG
+# Each service pins its own tag (ADR-080). The resolved tags are exported so the
+# child render-env.sh writes the same values into .env; otherwise compose would
+# pull a different image than BACKEND_IMAGE below.
+resolve_image_tags "$DEPLOY_CONFIG"
 REGISTRY="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
 APP_NAME="$(json_val "$DEPLOY_CONFIG" appName)"
 COMPOSE="docker compose -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.modules.yml -f ${INSTALL_DIR}/compose.application.yml"
@@ -47,7 +49,7 @@ cd "$INSTALL_DIR"
 aws ecr get-login-password --region "$REGION" \
   | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null
 
-BACKEND_IMAGE="${REGISTRY}/${APP_NAME}-backend:${IMAGE_TAG}"
+BACKEND_IMAGE="${REGISTRY}/${APP_NAME}-backend:${BACKEND_IMAGE_TAG}"
 
 # Extract deploy/ assets (compose layers, Caddy template, scripts) from the
 # backend image before recreating anything. The image is the single source

@@ -13,12 +13,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEPLOY_CONFIG="$INSTALL_DIR/deploy.config.json"
-require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region imageTag ecrRepositoryPrefix appName
+require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region backendImageTag frontendImageTag ecrRepositoryPrefix appName
 REGION="$(resolve_region "$DEPLOY_CONFIG")"
-# An inherited IMAGE_TAG pins an exact image tag; export it so render-env.sh
-# renders the same tag into .env as the images pulled below.
-IMAGE_TAG="${IMAGE_TAG:-$(json_val "$DEPLOY_CONFIG" imageTag)}"
-export IMAGE_TAG
+# Per-service tags (ADR-080); exported so render-env.sh writes the same values
+# into .env as the images pulled below.
+resolve_image_tags "$DEPLOY_CONFIG"
 REGISTRY="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
 APP_NAME="$(json_val "$DEPLOY_CONFIG" appName)"
 COMPOSE="docker compose -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.modules.yml -f ${INSTALL_DIR}/compose.application.yml"
@@ -26,8 +25,8 @@ COMPOSE="docker compose -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR
 log() { echo "[start $(date -Is)] $*"; }
 mkdir -p "$INSTALL_DIR"
 
-BACKEND_IMAGE="${REGISTRY}/${APP_NAME}-backend:${IMAGE_TAG}"
-FRONTEND_IMAGE="${REGISTRY}/${APP_NAME}-frontend:${IMAGE_TAG}"
+BACKEND_IMAGE="${REGISTRY}/${APP_NAME}-backend:${BACKEND_IMAGE_TAG}"
+FRONTEND_IMAGE="${REGISTRY}/${APP_NAME}-frontend:${FRONTEND_IMAGE_TAG}"
 
 aws ecr get-login-password --region "$REGION" \
   | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null 2>&1 || true
