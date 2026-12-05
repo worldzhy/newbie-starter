@@ -136,14 +136,12 @@ services:
       - caddy_config:/config
     networks:
       - nwb
-    # required: false keeps the merged model valid when the "ui" profile is
-    # off and the frontend service is absent (compose >= 2.24, ADR-008 D1).
+    # backend only: the edge proxies to the UI by name and serves 502 until it
+    # exists, so declaring the UI here would force every boot to pull an image
+    # its own pipeline may not have published yet (ADR-080 per-service images).
     depends_on:
       backend:
         condition: service_started
-      frontend:
-        condition: service_started
-        required: false
 
 networks:
   nwb:
