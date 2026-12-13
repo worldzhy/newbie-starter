@@ -49,7 +49,7 @@
     "@nestjs/schematics": "^12.0.17",
     "@types/cookie-parser": "^1.4.7",
     "@types/express": "^5.0.6",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/pg": "^8.16.0",
     "eslint": "^9.39.4",
     "prettier": "^3.10.1",
