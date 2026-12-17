@@ -77,7 +77,7 @@ jobs:
       - name: Validate merged compose model
         working-directory: deploy
         run: |
-          printf 'APP_NAME=ci-smoke\nECR_REPOSITORY_PREFIX=placeholder\nBACKEND_IMAGE_TAG=ci\nFRONTEND_IMAGE_TAG=ci\n' > .env
+          printf 'APP_NAME=ci-smoke\nBACKEND_IMAGE=placeholder/backend:ci\nFRONTEND_IMAGE=placeholder/frontend:ci\n' > .env
           docker compose -f compose.framework.yml -f compose.modules.yml -f compose.application.yml config --quiet
           COMPOSE_PROFILES=ui docker compose -f compose.framework.yml -f compose.modules.yml -f compose.application.yml config --quiet
           rm .env
