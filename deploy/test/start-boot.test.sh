@@ -72,8 +72,8 @@ run_start() {
   cat >"$install/deploy.config.json" <<'JSON'
 {
   "region": "us-east-1",
-  "backendImageTag": "backend-sha",
-  "frontendImageTag": "ui-sha",
+  "backendImageTag": "123456789012.dkr.ecr.us-east-1.amazonaws.com/demo-backend:backend-sha",
+  "frontendImageTag": "123456789012.dkr.ecr.us-east-1.amazonaws.com/demo-frontend:ui-sha",
   "ecrRepositoryPrefix": "123456789012.dkr.ecr.us-east-1.amazonaws.com",
   "appName": "demo"
 }

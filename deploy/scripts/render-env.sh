@@ -4,9 +4,9 @@
 # Inputs (ADR-006 — host values live only in the two host config files):
 #   env.config.json     secretId -> AWS Secrets Manager secret holding the
 #                       app env keys; siteDomain/acmeEmail -> Caddyfile render
-#   deploy.config.json  ecrRepositoryPrefix/backendImageTag/frontendImageTag/region/appName ->
-#                       deployment plumbing injected into .env for compose
-#                       interpolation
+#   deploy.config.json  ecrRepositoryPrefix/region/appName plus the four
+#                       complete image references -> deployment plumbing
+#                       injected into .env for compose interpolation
 # Safe to re-run; never prints secret values.
 set -euo pipefail
 
@@ -22,8 +22,9 @@ require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region backendImageTag f
 SECRET_ID="$(json_val "$ENV_CONFIG" secretId)"
 SITE_DOMAIN="$(json_val "$ENV_CONFIG" siteDomain)"
 ACME_EMAIL="$(json_val "$ENV_CONFIG" acmeEmail)"
-# Per-service tags (ADR-080): deploy.sh, start.sh and this script resolve the
-# same two values so .env and the compose images stay on the same release.
+# Per-service references (ADR-080, ADR-092 D3): deploy.sh, start.sh and this
+# script resolve the same values so .env and the compose images stay on one
+# release.
 resolve_image_tags "$DEPLOY_CONFIG"
 ECR_PREFIX="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
 APP_NAME="$(json_val "$DEPLOY_CONFIG" appName)"
@@ -45,14 +46,16 @@ jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' \
   "$TMP_JSON" > "$INSTALL_DIR/.env"
 
 # Deployment plumbing injected from deploy.config.json, not the app secret:
-# compose interpolates ${APP_NAME} into the project name and, together with
-# ${ECR_REPOSITORY_PREFIX}/${BACKEND_IMAGE_TAG} (backend services) or
-# ${ECR_REPOSITORY_PREFIX}/${FRONTEND_IMAGE_TAG}, into image refs; ${AWS_REGION}
-# goes into the backup container's S3 region.
+# compose interpolates ${APP_NAME} into the project name and the four complete
+# image references into the service images (ADR-008 amendment: no prefix, app
+# name or tag is assembled in compose any more); ${AWS_REGION} goes into the
+# backup container's S3 region.
 cat >> "$INSTALL_DIR/.env" <<EOF
 ECR_REPOSITORY_PREFIX=$ECR_PREFIX
-BACKEND_IMAGE_TAG=$BACKEND_IMAGE_TAG
-FRONTEND_IMAGE_TAG=$FRONTEND_IMAGE_TAG
+BACKEND_IMAGE=$BACKEND_IMAGE
+WEB_SCANNER_IMAGE=$WEB_SCANNER_IMAGE
+PENETRATION_RUNNER_IMAGE=$PENETRATION_RUNNER_IMAGE
+FRONTEND_IMAGE=$FRONTEND_IMAGE
 AWS_REGION=$REGION
 APP_NAME=$APP_NAME
 EOF
