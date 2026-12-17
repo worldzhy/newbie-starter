@@ -1,30 +1,40 @@
 #!/usr/bin/env bash
-# Pull the requested images from ECR and recreate the compose services.
+# Converge the whole stack on the release recorded in deploy.config.json.
 # This is the SSM Run Command target for the GitHub Actions deploy pipeline.
 #
-# Usage: deploy.sh [service ...]
-#   deploy.sh                 # pull + recreate the whole stack (runs migrations)
-#   deploy.sh backend         # new backend image; postgres-migrate + module migrators run automatically
-#   deploy.sh frontend        # deploy a new frontend image
+# Usage: deploy.sh
+#   No arguments, deliberately (ADR-092 D1): the only release verb is a
+#   whole-stack `up -d`, and scope comes from the difference between the
+#   recorded release and what is running. A per-service verb would be a second
+#   way to bypass that convergence, guarded only by discipline.
 #
-# Image tags are per service (ADR-080): backend services resolve through
-# backendImageTag / BACKEND_IMAGE_TAG and frontend through frontendImageTag /
-# FRONTEND_IMAGE_TAG. A shared IMAGE_TAG is not read at all.
+# Image references are complete references held per service (ADR-080 write
+# wing, ADR-092 D3): a release injects BACKEND_IMAGE_TAG, WEB_SCANNER_IMAGE_TAG,
+# PENETRATION_RUNNER_IMAGE_TAG and FRONTEND_IMAGE_TAG carrying
+# `<repo>@sha256:<digest>`. This script validates that shape, writes back only
+# the keys it received, and renders the same references into .env. A shared
+# IMAGE_TAG is not read at all.
 #
 # The exit code is a readiness judgement, not just compose's (ADR-047): every
-# recreated service must be healthy/running (one-shots must exit 0), and any
+# service in the stack must be healthy/running (one-shots must exit 0), and any
 # failure prints its own diagnostics instead of a bare exit status.
 set -eEuo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
+if [ "$#" -gt 0 ]; then
+  echo "ERROR: deploy.sh takes no arguments (ADR-092: whole-stack convergence only); got: $*" >&2
+  exit 2
+fi
+
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEPLOY_CONFIG="$INSTALL_DIR/deploy.config.json"
 require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region backendImageTag frontendImageTag ecrRepositoryPrefix appName
 REGION="$(resolve_region "$DEPLOY_CONFIG")"
-# Each service pins its own tag (ADR-080). The resolved tags are exported so the
-# child render-env.sh writes the same values into .env; otherwise compose would
-# pull a different image than BACKEND_IMAGE below.
+# Each service pins its own complete reference (ADR-080, ADR-092 D3). The
+# resolved values are exported so every compose call below — including the
+# child render-env.sh — sees the same release instead of the .env written by
+# the previous one.
 resolve_image_tags "$DEPLOY_CONFIG"
 REGISTRY="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
 APP_NAME="$(json_val "$DEPLOY_CONFIG" appName)"
@@ -33,10 +43,10 @@ install_failure_trap
 
 # Serialize deploys against this install directory. Backend and frontend
 # releases are independent commands that share one host, and each run pulls
-# images, extracts deploy assets and re-renders .env/Caddyfile in place; two
-# concurrent runs can interleave those writes. The lock is per install dir and
-# the kernel releases it when the script exits, so a crashed run leaves no
-# stale lock behind.
+# images, extracts deploy assets, re-renders .env/Caddyfile and writes the host
+# config in place; two concurrent runs can interleave those writes. The lock is
+# per install dir and the kernel releases it when the script exits, so a crashed
+# run leaves no stale lock behind.
 if command -v flock >/dev/null 2>&1; then
   exec 9>"${INSTALL_DIR}/.deploy-lock"
   flock -w 900 9 || die "another deploy has held ${INSTALL_DIR}/.deploy-lock for 900s; refusing to run concurrently"
@@ -49,7 +59,16 @@ cd "$INSTALL_DIR"
 aws ecr get-login-password --region "$REGION" \
   | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null
 
-BACKEND_IMAGE="${REGISTRY}/${APP_NAME}-backend:${BACKEND_IMAGE_TAG}"
+# Record the references this run owns before .env is rendered from the same
+# config (ADR-080 write wing): the record on disk and the containers then
+# describe one release, and the next convergence reads it as its input.
+WRITES="$(pending_image_writes)"
+WROTE="[]"
+if [ -n "$WRITES" ]; then
+  mapfile -t write_args < <(printf '%s\n' "$WRITES" | cut -f1,2 | tr '\t' '\n')
+  write_image_tags "$DEPLOY_CONFIG" "${write_args[@]}"
+  WROTE="$(printf '%s\n' "$WRITES" | cut -f1 | jq -Rcs 'split("\n") | map(select(length > 0))')"
+fi
 
 # Extract deploy/ assets (compose layers, Caddy template, scripts) from the
 # backend image before recreating anything. The image is the single source
@@ -78,45 +97,34 @@ if [ "$(caddyfile_hash)" != "$CADDYFILE_BEFORE" ] \
   fi
 fi
 
-if [ "$#" -eq 0 ]; then
-  $COMPOSE pull
-  $COMPOSE up -d
-  # Enumerate with -a: a service that was created and then died is exactly what
-  # the gate must catch, and plain `ps --services` omits exited containers
-  # (R37-01). This stack declares no profiles, so the list is the full set
-  # `up -d` just managed.
-  mapfile -t deployed < <($COMPOSE ps -a --services)
-  [ "${#deployed[@]}" -gt 0 ] || ready_fail "no services found after up -d; nothing to verify"
-  wait_for_services_ready "${deployed[@]}"
-else
-  $COMPOSE pull "$@"
+# Plan before touching anything (ADR-092 D2): compose's own dry-run is the
+# statement of what this release will change, and it goes to both the SSM
+# output and the shared event log below.
+BEFORE_SNAPSHOT="$(ps_snapshot)"
+PLAN="$(deploy_plan_json "$BEFORE_SNAPSHOT")"
+echo "=== deploy plan ==="
+print_change_lines "$PLAN"
 
-  # A backend release must always run every one-shot migration service
-  # (postgres-migrate plus each module's <key>-migrate, discovered from the
-  # merged compose model so this script stays module-agnostic, ADR-008 D1)
-  # against the new image before the backend container is recreated. They
-  # share the backend image, so no extra pull is needed.
-  services=("$@")
-  if printf '%s\n' "$@" | grep -qx "backend"; then
-    while IFS= read -r one_shot; do
-      if ! printf '%s\n' "${services[@]}" | grep -qx "$one_shot"; then
-        services+=("$one_shot")
-      fi
-    done < <($COMPOSE config --services | grep -- '-migrate$' || true)
+$COMPOSE pull
+$COMPOSE up -d
+# Enumerate with -a: a service that was created and then died is exactly what
+# the gate must catch, and plain `ps --services` omits exited containers
+# (R37-01). This stack declares no profiles and no positional services any
+# more, so the list is the full set `up -d` just managed.
+mapfile -t deployed < <($COMPOSE ps -a --services)
+[ "${#deployed[@]}" -gt 0 ] || ready_fail "no services found after up -d; nothing to verify"
+wait_for_services_ready "${deployed[@]}"
 
-    # db-seed is not a migrator (it does not match the -migrate$ pattern) but
-    # it must also run on every backend release so its idempotent seed
-    # converges. Projects that do not declare the service are unaffected.
-    if $COMPOSE config --services | grep -qx "db-seed"; then
-      if ! printf '%s\n' "${services[@]}" | grep -qx "db-seed"; then
-        services+=("db-seed")
-      fi
-    fi
-  fi
-
-  $COMPOSE up -d "${services[@]}"
-  wait_for_services_ready "${services[@]}"
-fi
+# Report after the fact: what actually changed, by container identity and image
+# reference. A whole-stack convergence can replace containers another
+# repository's pipeline published, and that is precisely what this line makes
+# visible.
+AFTER_SNAPSHOT="$(ps_snapshot)"
+REPORT="$(deploy_report_json "$BEFORE_SNAPSHOT" "$AFTER_SNAPSHOT")"
+echo "=== deploy report ==="
+print_change_lines "$REPORT"
+record_deploy_event "$PLAN" "$REPORT" "$WROTE"
+echo "=== deploy end ==="
 
 docker image prune -f >/dev/null
-echo "deploy.sh completed: $*"
+echo "deploy.sh completed"

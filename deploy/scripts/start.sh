@@ -15,18 +15,17 @@ INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEPLOY_CONFIG="$INSTALL_DIR/deploy.config.json"
 require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region backendImageTag frontendImageTag ecrRepositoryPrefix appName
 REGION="$(resolve_region "$DEPLOY_CONFIG")"
-# Per-service tags (ADR-080); exported so render-env.sh writes the same values
-# into .env as the images pulled below.
+# Per-service complete references (ADR-080, ADR-092 D3); exported so
+# render-env.sh writes the same values into .env as the images pulled below.
 resolve_image_tags "$DEPLOY_CONFIG"
 REGISTRY="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
-APP_NAME="$(json_val "$DEPLOY_CONFIG" appName)"
 COMPOSE="docker compose -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.modules.yml -f ${INSTALL_DIR}/compose.application.yml"
 
 log() { echo "[start $(date -Is)] $*"; }
 mkdir -p "$INSTALL_DIR"
 
-BACKEND_IMAGE="${REGISTRY}/${APP_NAME}-backend:${BACKEND_IMAGE_TAG}"
-FRONTEND_IMAGE="${REGISTRY}/${APP_NAME}-frontend:${FRONTEND_IMAGE_TAG}"
+# BACKEND_IMAGE / FRONTEND_IMAGE are the resolved references themselves; this
+# script never assembles a repository, app name or tag (ADR-008 amendment).
 
 aws ecr get-login-password --region "$REGION" \
   | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null 2>&1 || true

@@ -23,7 +23,7 @@ services:
   # the seed command from prisma.config.ts (tsx ./prisma/seed.ts); tsx ships
   # in the image's node_modules.
   db-seed:
-    image: ${ECR_REPOSITORY_PREFIX}/${APP_NAME}-backend:${BACKEND_IMAGE_TAG}
+    image: ${BACKEND_IMAGE}
     restart: "no"
     env_file:
       - ./.env

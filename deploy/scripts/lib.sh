@@ -3,15 +3,21 @@
 #
 # Host config contract (ADR-006 C1): two host-owned JSON files live at the
 # install root, created once by the operator and never overwritten by
-# deploys. Framework scripts read them and fail fast on anything missing:
+# template sync. Framework scripts read them and fail fast on anything missing:
 #
-#   deploy.config.json  {"region", "backendImageTag", "frontendImageTag", "ecrRepositoryPrefix", "appName"}
+#   deploy.config.json  {"region", "backendImageTag", "webScannerImageTag", "penetrationRunnerImageTag", "frontendImageTag", "ecrRepositoryPrefix", "appName"}
 #   env.config.json     {"region", "secretId", "siteDomain", "acmeEmail"}
+#
+# The four image keys hold complete image references (`<repo>@sha256:<digest>`
+# once a real release has run, a tag on a freshly seeded host; ADR-092 D3).
+# deploy.sh is their only writer (ADR-080 write wing): it records the release it
+# just converged to, so the host keeps a record of what is deployed. A host that
+# declares no service for a key leaves it unset.
 #
 # Schema examples use placeholders on purpose: no host literals may appear
 # in framework files.
 
-DEPLOY_CONFIG_SCHEMA='{"region": "<aws-region>", "backendImageTag": "<backend image tag, e.g. prod>", "frontendImageTag": "<frontend image tag, e.g. prod>", "ecrRepositoryPrefix": "<account>.dkr.ecr.<region>.amazonaws.com", "appName": "<app name, e.g. myapp>"}'
+DEPLOY_CONFIG_SCHEMA='{"region": "<aws-region>", "backendImageTag": "<registry>/<app>-backend@sha256:<digest>", "webScannerImageTag": "<registry>/<app>-web-scanner@sha256:<digest>", "penetrationRunnerImageTag": "<registry>/<app>-penetration-runner@sha256:<digest>", "frontendImageTag": "<registry>/<app>-frontend@sha256:<digest>", "ecrRepositoryPrefix": "<account>.dkr.ecr.<region>.amazonaws.com", "appName": "<app name, e.g. myapp>"}'
 ENV_CONFIG_SCHEMA='{"region": "<aws-region>", "secretId": "<stack>/<env>/env", "siteDomain": "<public domain>", "acmeEmail": "<letsencrypt contact>"}'
 
 # die MESSAGE — fail fast with one line of context. Before install_failure_trap
@@ -48,19 +54,98 @@ Expected schema: $schema"
 # json_val FILE KEY — echo the (already validated) key's value.
 json_val() { jq -r --arg k "$2" '.[$k] // ""' "$1"; }
 
-# resolve_image_tags CONFIG — export BACKEND_IMAGE_TAG and FRONTEND_IMAGE_TAG
-# from a caller override or CONFIG (ADR-080). Each service resolves only through
-# its own key: there is no shared tag and no fallback to the other service's
-# value, so a missing key fails here instead of deploying a plausible-looking
-# but wrong image. The two repositories are built independently, so one tag
-# never describes both.
+# is_digest_ref REF — true when REF pins its repository by digest
+# (<repo>@sha256:<64 hex>), the only shape a release may inject (ADR-092 D3).
+is_digest_ref() { printf '%s' "$1" | grep -Eq '@sha256:[0-9a-f]{64}$'; }
+
+# resolve_image_tags CONFIG — export the four complete image references compose
+# interpolates (BACKEND_IMAGE, WEB_SCANNER_IMAGE, PENETRATION_RUNNER_IMAGE,
+# FRONTEND_IMAGE). Each service resolves only through its own key: there is no
+# shared reference and no fallback to another service's value, so a missing key
+# fails here instead of deploying a plausible-looking but wrong image. An
+# injected <SERVICE>_IMAGE_TAG wins over the config value (ADR-080 C1) and must
+# be a digest reference: a mutable tag on the release path is exactly what
+# ADR-092 D3 closes. A config value that is still a tag is legitimate only
+# between first boot and the first real release, so it warns instead of failing.
+# The prefix, app name and tag are no longer assembled here (ADR-008 amendment):
+# a tag and a digest are the same thing to compose — one opaque reference.
 resolve_image_tags() {
-  local config="$1"
-  BACKEND_IMAGE_TAG="${BACKEND_IMAGE_TAG:-$(json_val "$config" backendImageTag)}"
-  FRONTEND_IMAGE_TAG="${FRONTEND_IMAGE_TAG:-$(json_val "$config" frontendImageTag)}"
-  [ -n "$BACKEND_IMAGE_TAG" ] || die "backendImageTag is empty in $config (set it or pass BACKEND_IMAGE_TAG)"
-  [ -n "$FRONTEND_IMAGE_TAG" ] || die "frontendImageTag is empty in $config (set it or pass FRONTEND_IMAGE_TAG)"
-  export BACKEND_IMAGE_TAG FRONTEND_IMAGE_TAG
+  local config="$1" i config_key env_key value
+  local -a config_keys=(backendImageTag webScannerImageTag penetrationRunnerImageTag frontendImageTag)
+  local -a env_keys=(BACKEND_IMAGE_TAG WEB_SCANNER_IMAGE_TAG PENETRATION_RUNNER_IMAGE_TAG FRONTEND_IMAGE_TAG)
+  # backend and frontend carry framework services; the sidecar keys are only
+  # required from hosts whose compose model declares those services.
+  local -a required=(1 0 0 1)
+  local -a values=()
+  for i in 0 1 2 3; do
+    config_key="${config_keys[$i]}"
+    env_key="${env_keys[$i]}"
+    value="${!env_key:-}"
+    if [ -n "$value" ]; then
+      is_digest_ref "$value" || die "$env_key must be a digest reference (<repo>@sha256:<64 hex>), got: $value"
+    else
+      value="$(json_val "$config" "$config_key")"
+      if [ -n "$value" ] && ! is_digest_ref "$value"; then
+        echo "WARNING: $config_key in $config is not a digest reference ($value); converging to it until a release writes one" >&2
+      fi
+    fi
+    if [ -z "$value" ] && [ "${required[$i]}" = 1 ]; then
+      die "$config_key is empty in $config and no $env_key was injected"
+    fi
+    values+=("$value")
+  done
+  BACKEND_IMAGE="${values[0]}"
+  WEB_SCANNER_IMAGE="${values[1]}"
+  PENETRATION_RUNNER_IMAGE="${values[2]}"
+  FRONTEND_IMAGE="${values[3]}"
+  export BACKEND_IMAGE WEB_SCANNER_IMAGE PENETRATION_RUNNER_IMAGE FRONTEND_IMAGE
+}
+
+# pending_image_writes — echo "key<TAB>reference" for every service whose
+# override arrived on this run. That set is the whole write scope (ADR-080 write
+# wing): the side that released records what it released, and a manual run that
+# injected nothing records nothing.
+pending_image_writes() {
+  if [ -n "${BACKEND_IMAGE_TAG:-}" ]; then printf 'backendImageTag\t%s\n' "$BACKEND_IMAGE"; fi
+  if [ -n "${WEB_SCANNER_IMAGE_TAG:-}" ]; then printf 'webScannerImageTag\t%s\n' "$WEB_SCANNER_IMAGE"; fi
+  if [ -n "${PENETRATION_RUNNER_IMAGE_TAG:-}" ]; then
+    printf 'penetrationRunnerImageTag\t%s\n' "$PENETRATION_RUNNER_IMAGE"
+  fi
+  if [ -n "${FRONTEND_IMAGE_TAG:-}" ]; then printf 'frontendImageTag\t%s\n' "$FRONTEND_IMAGE"; fi
+}
+
+# config_mode FILE — permission bits to restore after an atomic rewrite.
+config_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || echo 600; }
+
+# write_image_tags CONFIG KEY REFERENCE... — record this release's references in
+# the host config (ADR-080 write wing, ADR-092 D3). Every listed key is set;
+# every other key keeps its exact value. The replacement is atomic (temporary
+# file in the same directory + mv), so a failed write never leaves a half-written
+# config behind. Old and new values are printed for the deploy log.
+write_image_tags() {
+  local config="$1"; shift
+  local key value old mode tmp filter="."
+  [ "$#" -gt 0 ] || return 0
+  local -a jq_args=()
+  while [ "$#" -gt 0 ]; do
+    key="$1" value="$2"; shift 2
+    old="$(json_val "$config" "$key")"
+    if [ "$old" = "$value" ]; then
+      echo "image reference unchanged: $key"
+    else
+      echo "image reference written: $key: ${old:-<unset>} -> $value"
+    fi
+    jq_args+=(--arg "v_$key" "$value")
+    filter="$filter | .[\"$key\"] = \$v_$key"
+  done
+  mode="$(config_mode "$config")"
+  tmp="$(mktemp "${config}.XXXXXX")" || die "cannot create a temporary file beside $config"
+  if ! jq "${jq_args[@]}" "$filter" "$config" >"$tmp"; then
+    rm -f "$tmp"
+    die "failed to rewrite $config; it was left untouched"
+  fi
+  chmod "$mode" "$tmp"
+  mv "$tmp" "$config"
 }
 
 # compose.application.yml zone markers (ADR-032): the block between them is
@@ -296,7 +381,7 @@ report_deploy_failure() {
       echo "  2. select * from _prisma_migrations where finished_at is null and rolled_back_at is null;"
       echo "  3. fix the data/guard cause, then mark the failed row rolled back:"
       echo "     docker compose run --rm --no-deps -T postgres-migrate npx prisma migrate resolve --rolled-back <migration_name>"
-      echo "  4. rerun: ${INSTALL_DIR:-<install dir>}/scripts/deploy.sh <services>"
+      echo "  4. rerun: ${INSTALL_DIR:-<install dir>}/scripts/deploy.sh"
       echo "do not drop or rewrite data to get past a guard; it is protecting existing rows."
     } >&2
   fi
@@ -309,6 +394,89 @@ report_deploy_failure() {
 install_failure_trap() {
   DEPLOY_FAILURE_TRAP=1
   trap 'report_deploy_failure "$?" "$LINENO"' ERR
+}
+
+# --- Release plan, report and the shared event log (ADR-092 D2) ---
+#
+# A deploy must say what it is about to change, what it changed, and leave both
+# records where the other repository's pipeline can read them. The event log is
+# append-only and deploy.sh is its only writer; readers tail the last lines.
+
+DEPLOY_EVENTS_FILE="deploy-events.jsonl"
+
+# ps_snapshot — echo the stack's containers as a normalized JSON array
+# [{service, name, id, image}]. `-a` is mandatory: one-shot migration and seed
+# containers have already exited and plain `ps` would hide them.
+ps_snapshot() {
+  $COMPOSE ps -a --format json 2>/dev/null \
+    | jq -cs 'flatten | map({service: (.Service // ""), name: (.Name // ""), id: (.ID // ""), image: (.Image // "")}) | sort_by(.service)' \
+      2>/dev/null || echo '[]'
+}
+
+# desired_images — echo "service<TAB>image" for every service in the merged
+# compose model, i.e. the references this run wants running.
+desired_images() {
+  $COMPOSE config --format json 2>/dev/null \
+    | jq -r '.services | to_entries[] | "\(.key)\t\(.value.image // "")"' 2>/dev/null || true
+}
+
+# deploy_plan_json BEFORE_SNAPSHOT — echo the structured plan for `up -d`:
+# [{service, action, from, to}] for every container compose itself says it will
+# create, recreate or start (`--dry-run up -d`, ADR-092 D2). The affected set is
+# compose's own diff, not a list this script keeps.
+deploy_plan_json() {
+  local before="$1" dry desired
+  dry="$($COMPOSE --dry-run up -d 2>&1)" || { printf '[]'; return 0; }
+  desired="$(desired_images)"
+  printf '%s\n' "$dry" \
+    | sed -nE 's/^[[:space:]]*Container[[:space:]]+([^[:space:]]+)[[:space:]]+([A-Za-z]+).*$/\1\t\2/p' \
+    | while IFS="$(printf '\t')" read -r name action; do
+        service="${name#"${APP_NAME}-"}"
+        service="${service%-*}"
+        printf '%s\t%s\t%s\t%s\n' "$service" "$action" \
+          "$(printf '%s\n' "$before" | jq -r --arg s "$service" '.[] | select(.service == $s) | .image' | head -1)" \
+          "$(printf '%s\n' "$desired" | awk -F'\t' -v s="$service" '$1 == s {print $2; exit}')"
+      done \
+    | jq -Rcs 'split("\n") | map(select(length > 0) | split("\t") | {service: .[0], action: .[1], from: (.[2] // ""), to: (.[3] // "")}) | map(select(.action != "Noop"))'
+}
+
+# deploy_report_json BEFORE AFTER — echo the containers this run actually
+# replaced, judged by container identity and image reference
+# [{service, container, from, to}]. A container that kept its id and image was
+# left alone by compose and is not part of the report.
+deploy_report_json() {
+  jq -cn --argjson before "$1" --argjson after "$2" '
+    ($before | map({key: .name, value: .}) | from_entries) as $old
+    | [$after[]
+       | . as $c
+       | ($old[$c.name] // null) as $p
+       | select($p == null or $p.id != $c.id or $p.image != $c.image)
+       | {service: $c.service, container: $c.name, from: ($p.image // ""), to: $c.image}]
+  '
+}
+
+# print_change_lines CHANGES — render a plan or report array as one line per
+# entry, or a single line saying nothing changed.
+print_change_lines() {
+  printf '%s' "$1" | jq -r '
+    if length == 0 then "no service changes"
+    else .[] | "\(.service) \(.action // "recreated"): \(.from // "<none>") -> \(.to // "")"
+    end'
+}
+
+# record_deploy_event PLAN REPORT WROTE — append one line to the shared event
+# log at the install root. Append-only, so a reader never races a rewrite; a
+# failed append warns instead of failing an already-converged deploy.
+record_deploy_event() {
+  local plan="$1" report="$2" wrote="$3" file="${INSTALL_DIR}/${DEPLOY_EVENTS_FILE}" line
+  line="$(jq -cn --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson plan "$plan" --argjson report "$report" --argjson wrote "$wrote" \
+    '{ts: $ts, wrote: $wrote, plan: $plan, report: $report}' 2>/dev/null)" || line=""
+  if [ -z "$line" ]; then
+    echo "WARNING: could not format the deploy event; $file not updated" >&2
+    return 0
+  fi
+  printf '%s\n' "$line" >>"$file" || echo "WARNING: could not append to $file" >&2
 }
 
 # resolve_region CONFIG_FILE — echo the AWS region. Precedence: the config
