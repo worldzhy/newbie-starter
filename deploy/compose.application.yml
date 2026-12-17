@@ -28,8 +28,6 @@ services:
     env_file:
       - ./.env
     command: ["npx", "prisma", "db", "seed"]
-    networks:
-      - nwb
     depends_on:
       postgres-migrate:
         condition: service_completed_successfully

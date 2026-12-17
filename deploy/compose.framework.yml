@@ -10,8 +10,8 @@
 # anything above it.
 #
 # Runs on a single EC2 host behind Caddy. Only Caddy publishes host ports
-# (80/443); every other service is reachable only on the internal "nwb"
-# network. Variables are interpolated from .env in this directory, rendered
+# (80/443); every other service is reachable only on the network compose
+# creates for the project. Variables are interpolated from .env in this directory, rendered
 # by scripts/render-env.sh: app keys come from the Secrets Manager secret
 # (env.config.json), deployment plumbing (ECR_REPOSITORY_PREFIX /
 # BACKEND_IMAGE_TAG / FRONTEND_IMAGE_TAG / AWS_REGION) comes from
@@ -40,8 +40,6 @@ services:
       - ./.env
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
-    networks:
-      - nwb
     labels:
       # backup.sh discovers backup engines from this label (ADR-008 D5).
       newbie.backup-engine: postgres
@@ -62,8 +60,6 @@ services:
     # committed migration deploys a no-op here — the CI drift guard is what
     # catches that.
     command: ["npx", "prisma", "migrate", "deploy"]
-    networks:
-      - nwb
     depends_on:
       postgres:
         condition: service_healthy
@@ -75,8 +71,6 @@ services:
       - ./.env
     expose:
       - "3000"
-    networks:
-      - nwb
     stop_grace_period: 30s
     healthcheck:
       test:
@@ -111,8 +105,6 @@ services:
       - HOSTNAME=0.0.0.0
     expose:
       - "3001"
-    networks:
-      - nwb
     healthcheck:
       test:
         - "CMD"
@@ -134,18 +126,12 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
-    networks:
-      - nwb
     # backend only: the edge proxies to the UI by name and serves 502 until it
     # exists, so declaring the UI here would force every boot to pull an image
     # its own pipeline may not have published yet (ADR-080 per-service images).
     depends_on:
       backend:
         condition: service_started
-
-networks:
-  nwb:
-    driver: bridge
 
 volumes:
   caddy_data:
