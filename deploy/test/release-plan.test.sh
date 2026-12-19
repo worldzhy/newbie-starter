@@ -170,6 +170,20 @@ result="$(plan_image_writes "$TMP/plan.json" | cut -f1,2 | tr '\t' '|')"
 [ "$result" = "backendImageTag|repo/app@sha256:bbb" ] && ok "write-back maps the service to its config key" \
   || bad "write-back maps the service to its config key: $result"
 
+# 12. The notification summary is one machine-readable line of counts; the full
+#     plan stays in the event log and the SSM output (ADR-094 amendment B).
+SUMMARY_ID="$(plan_id_of_text "$PLAN")"
+SUMMARY="$(deploy_summary_json "$PLAN" "$SUMMARY_ID" '[{"service":"backend","container":"c1","from":"a","to":"b"}]')"
+result="$(printf '%s\n' "$SUMMARY" | wc -l | tr -d ' ')"
+[ "$result" = "1" ] && ok "the deploy summary is a single line" \
+  || bad "the deploy summary is a single line: $result"
+result="$(printf '%s' "$SUMMARY" | jq -r '[.planId, (.recreated | join(",")), .images, .migrations.postgres, .migrations.clickhouse, .envKeys] | @csv')"
+[ "$result" = "\"$SUMMARY_ID\",\"backend\",1,1,1,1" ] && ok "the summary carries the planId and the counts" \
+  || bad "the summary carries the planId and the counts: $result"
+result="$(printf '%s' "$SUMMARY" | jq -r 'has("env") or has("services")')"
+[ "$result" = "false" ] && ok "the summary carries no per-key env listing" \
+  || bad "the summary carries no per-key env listing: $result"
+
 if [ "$failures" -eq 0 ]; then
   echo "all release plan tests passed"
 else
