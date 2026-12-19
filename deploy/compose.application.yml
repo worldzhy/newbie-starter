@@ -11,7 +11,7 @@
 # - Outside the markers: instance-private. Seeded once from the image on
 #   first install, then never touched by deploys.
 #
-# Scripts always pass -f compose.framework.yml -f compose.modules.yml
+# Scripts always pass -f compose.framework.yml -f compose.datastores.yml
 # -f compose.application.yml in that order, so same-key fields here win over
 # the lower layers.
 

@@ -25,7 +25,7 @@ bad() {
 # A deploy payload shaped like the one the backend image carries.
 FIXTURE="$TMP/fixture"
 mkdir -p "$FIXTURE/scripts"
-for f in compose.framework.yml compose.modules.yml compose.application.yml Caddyfile.tmpl; do
+for f in compose.framework.yml compose.datastores.yml compose.application.yml Caddyfile.tmpl; do
   : >"$FIXTURE/$f"
 done
 cp "$SRC/lib.sh" "$FIXTURE/scripts/lib.sh"
