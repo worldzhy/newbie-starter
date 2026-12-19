@@ -17,9 +17,9 @@ require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region backendImageTag f
 REGION="$(resolve_region "$DEPLOY_CONFIG")"
 # Per-service complete references (ADR-080, ADR-092 D3); exported so
 # render-env.sh writes the same values into .env as the images pulled below.
-resolve_image_tags "$DEPLOY_CONFIG"
-REGISTRY="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
-COMPOSE="docker compose -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.modules.yml -f ${INSTALL_DIR}/compose.application.yml"
+export_deploy_env "$DEPLOY_CONFIG"
+REGISTRY="$ECR_REPOSITORY_PREFIX"
+init_compose
 
 log() { echo "[start $(date -Is)] $*"; }
 mkdir -p "$INSTALL_DIR"

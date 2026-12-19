@@ -25,10 +25,8 @@ ACME_EMAIL="$(json_val "$ENV_CONFIG" acmeEmail)"
 # Per-service references (ADR-080, ADR-092 D3): deploy.sh, start.sh and this
 # script resolve the same values so .env and the compose images stay on one
 # release.
-resolve_image_tags "$DEPLOY_CONFIG"
-ECR_PREFIX="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
-APP_NAME="$(json_val "$DEPLOY_CONFIG" appName)"
-REGION="$(resolve_region "$DEPLOY_CONFIG")"
+export_deploy_env "$DEPLOY_CONFIG"
+REGION="$AWS_REGION"
 
 mkdir -p "$INSTALL_DIR"
 TMP_JSON="$(mktemp)"
@@ -44,22 +42,12 @@ umask 077
 # line with "export KEY=VALUE" semantics.
 jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' \
   "$TMP_JSON" > "$INSTALL_DIR/.env"
-
-# Deployment plumbing injected from deploy.config.json, not the app secret:
-# compose interpolates ${APP_NAME} into the project name and the four complete
-# image references into the service images (ADR-008 amendment: no prefix, app
-# name or tag is assembled in compose any more); ${AWS_REGION} goes into the
-# backup container's S3 region.
-cat >> "$INSTALL_DIR/.env" <<EOF
-ECR_REPOSITORY_PREFIX=$ECR_PREFIX
-BACKEND_IMAGE=$BACKEND_IMAGE
-WEB_SCANNER_IMAGE=$WEB_SCANNER_IMAGE
-PENETRATION_RUNNER_IMAGE=$PENETRATION_RUNNER_IMAGE
-FRONTEND_IMAGE=$FRONTEND_IMAGE
-AWS_REGION=$REGION
-APP_NAME=$APP_NAME
-EOF
 chmod 600 "$INSTALL_DIR/.env"
+
+# Deployment plumbing is not written to any file (ADR-093 amendment A): the
+# entry scripts export the four image references, ECR prefix, region and app
+# name out of deploy.config.json, and compose interpolates them from the process
+# environment. This script only needs ${APP_NAME} locally for the project name.
 
 if [ ! -f "$INSTALL_DIR/Caddyfile.tmpl" ]; then
   echo "Caddyfile.tmpl missing; run start.sh first to extract deploy assets" >&2
@@ -72,10 +60,8 @@ fi
 # compose model which services it actually enables; if compose cannot answer,
 # keep the shipped frontend route so a UI host never loses its frontend.
 FRONTEND_FALLBACK="reverse_proxy frontend:3001"
-if SERVICES="$(docker compose --project-directory "$INSTALL_DIR" --env-file "$INSTALL_DIR/.env" \
-  -f "$INSTALL_DIR/compose.framework.yml" \
-  -f "$INSTALL_DIR/compose.modules.yml" \
-  -f "$INSTALL_DIR/compose.application.yml" config --services 2>/dev/null)"; then
+init_compose
+if SERVICES="$($COMPOSE config --services 2>/dev/null)"; then
   printf '%s\n' "$SERVICES" | grep -qx frontend || FRONTEND_FALLBACK='respond "" 404'
 else
   echo "compose model unavailable; keeping the frontend fallback route" >&2

@@ -229,7 +229,9 @@ extract_deploy_assets() {
   mkdir -p "${install_dir}/.deploy-new"
   docker cp "${cid}:/deploy/." "${install_dir}/.deploy-new/"
   cp "${install_dir}/.deploy-new/compose.framework.yml" "${install_dir}/compose.framework.yml"
-  cp "${install_dir}/.deploy-new/compose.modules.yml" "${install_dir}/compose.modules.yml"
+  # compose.datastores.yml belongs to the host (ADR-093): the image carries no
+  # copy, and an existing file is never overwritten. compose.modules.yml retired
+  # with the same ADR, so it is no longer extracted either.
   install_compose_application "${install_dir}/.deploy-new/compose.application.yml" \
     "${install_dir}/compose.application.yml"
   cp "${install_dir}/.deploy-new/Caddyfile.tmpl" "${install_dir}/Caddyfile.tmpl"
@@ -497,4 +499,29 @@ resolve_region() {
   fi
   [ -n "$region" ] || die "region unresolved: set \"region\" in $file (IMDS unavailable)"
   echo "$region"
+}
+
+# export_deploy_env CONFIG — export every deployment key the compose model
+# interpolates. Nothing is written to a file (ADR-093 amendment A): the process
+# environment is the only channel, so a missing value fails the compose call
+# instead of interpolating to empty.
+export_deploy_env() {
+  local file="$1"
+  resolve_image_tags "$file"
+  APP_NAME="$(json_val "$file" appName)"
+  export APP_NAME
+  ECR_REPOSITORY_PREFIX="$(json_val "$file" ecrRepositoryPrefix)"
+  export ECR_REPOSITORY_PREFIX
+  AWS_REGION="$(resolve_region "$file")"
+  export AWS_REGION
+}
+
+# init_compose — build the compose command shared by every script (ADR-093 D2).
+# Three layers merge in a fixed order; datastore services live in the host's
+# compose.datastores.yml, so no module-rendered layer exists any more.
+# Interpolation reads .env (application keys) plus the deployment keys the entry
+# script exported from deploy.config.json — deployment plumbing is never written
+# to a file and never reaches a container.
+init_compose() {
+  COMPOSE="docker compose --project-directory ${INSTALL_DIR} -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.datastores.yml -f ${INSTALL_DIR}/compose.application.yml --env-file ${INSTALL_DIR}/.env"
 }

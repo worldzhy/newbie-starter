@@ -78,8 +78,8 @@ jobs:
         working-directory: deploy
         run: |
           printf 'APP_NAME=ci-smoke\nBACKEND_IMAGE=placeholder/backend:ci\nFRONTEND_IMAGE=placeholder/frontend:ci\n' > .env
-          docker compose -f compose.framework.yml -f compose.modules.yml -f compose.application.yml config --quiet
-          COMPOSE_PROFILES=ui docker compose -f compose.framework.yml -f compose.modules.yml -f compose.application.yml config --quiet
+          docker compose -f compose.framework.yml -f compose.datastores.yml -f compose.application.yml config --quiet
+          COMPOSE_PROFILES=ui docker compose -f compose.framework.yml -f compose.datastores.yml -f compose.application.yml config --quiet
           rm .env
 
       # Image gate (R15-06): generated apps deploy this Dockerfile, so a broken
