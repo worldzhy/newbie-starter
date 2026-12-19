@@ -942,6 +942,22 @@ print_change_lines() {
     end'
 }
 
+# deploy_summary_json PLAN PLAN_ID REPORT — echo one compact JSON line for chat
+# notifications: the planId, the counts a reader decides on, and the services
+# this run actually replaced. The full plan and report stay in
+# `deploy-events.jsonl` and the SSM output; a notification that forwarded the
+# whole plan drowned those three facts in the per-key env listing (ADR-094
+# amendment B).
+deploy_summary_json() {
+  jq -cn --argjson plan "$1" --arg planId "$2" --argjson report "$3" '
+    {planId: $planId,
+     images: ($plan.images | length),
+     recreated: [$report[].service],
+     migrations: {postgres: ($plan.migrations.postgres | length),
+                  clickhouse: ($plan.migrations.clickhouse | length)},
+     envKeys: ($plan.env | length)}'
+}
+
 # record_deploy_event PLAN REPORT WROTE PLAN_ID [APPROVAL_JSON] — append one
 # line to the shared event log at the install root. `planId` makes a plan
 # single-use (ADR-094), and `approval` is present only when the environment

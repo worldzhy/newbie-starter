@@ -166,6 +166,11 @@ converge() {
   report="$(deploy_report_json "$before" "$after")"
   echo "=== deploy report ==="
   print_change_lines "$report"
+  # One machine-readable line for the pipeline's chat notification: the planId
+  # plus counts. The full plan above stays in the SSM output and the event log
+  # (ADR-094 amendment B).
+  echo "=== deploy summary ==="
+  deploy_summary_json "$plan" "$plan_id" "$report"
   record_deploy_event "$plan" "$report" "$WROTE" "$plan_id" "$approval"
   echo "=== deploy end ==="
 }
