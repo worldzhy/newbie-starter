@@ -91,4 +91,4 @@ sed -e "s|__SITE_DOMAIN__|$(sed_escape "${SITE_DOMAIN}")|g" \
   "$INSTALL_DIR/Caddyfile.tmpl" > "$INSTALL_DIR/Caddyfile"
 chmod 644 "$INSTALL_DIR/Caddyfile"
 
-echo "rendered .env ($(wc -l < "$INSTALL_DIR/.env") keys), .env.deploy (7 keys) and Caddyfile for ${SITE_DOMAIN}"
+echo "rendered .env ($(wc -l < "$INSTALL_DIR/.env") keys), .env.deploy ($(wc -l < "$INSTALL_DIR/.env.deploy") keys) and Caddyfile for ${SITE_DOMAIN}"
