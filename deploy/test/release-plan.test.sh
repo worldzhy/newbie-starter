@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# Behaviour tests for the release plan contract (ADR-094).
+#
+# The contract under test: a plan is canonical JSON addressed by its own
+# sha256, a plan id is stable across key order but changes with content, and an
+# approval is rejectable for expiry, state drift and replay. Pure bash + jq: no
+# docker, no AWS, no network.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB="$SCRIPT_DIR/../scripts/lib.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+INSTALL_DIR="$TMP"
+export INSTALL_DIR
+
+failures=0
+ok() { echo "ok - $1"; }
+bad() {
+  echo "not ok - $1" >&2
+  failures=$((failures + 1))
+}
+
+source "$LIB"
+
+CREATE_AT="2026-12-19T00:00:00Z"
+EXPIRE_AT="2026-12-20T00:00:00Z"
+IMAGES='[{"service":"backend","from":"repo/app@sha256:aaa","to":"repo/app@sha256:bbb"}]'
+SERVICES='[{"service":"backend","action":"recreate"}]'
+MIGRATIONS='{"postgres":["20261219000000_add"],"clickhouse":["20261219000000"]}'
+ENV='[{"key":"POSTGRES_USER","services":["postgres","backend"]}]'
+
+make_plan() { # CREATED EXPIRES SERVICES
+  release_plan_json "$1" "$2" "$IMAGES" "$3" "$MIGRATIONS" "$ENV"
+}
+
+# 1. Plan generation: schemaVersion 1, the four fact groups, canonical bytes.
+PLAN="$(make_plan "$CREATE_AT" "$EXPIRE_AT" "$SERVICES")"
+result="$(printf '%s' "$PLAN" | jq -r '[.schemaVersion, (has("images")), (has("services")), (has("migrations")), (has("env"))] | @csv')"
+[ "$result" = '1,true,true,true,true' ] && ok "plan carries the schemaVersion 1 fields" \
+  || bad "plan carries the schemaVersion 1 fields: $result"
+case "$PLAN" in
+  *' '*) bad "plan is canonical (no whitespace)" ;;
+  *) ok "plan is canonical (no whitespace)" ;;
+esac
+
+# 2. A plan id is 64 lowercase hex characters.
+PLAN_ID="$(plan_id_of_text "$PLAN")"
+case "$PLAN_ID" in
+  *[!0-9a-f]*) bad "plan id is 64 lowercase hex characters: $PLAN_ID" ;;
+  *) [ "${#PLAN_ID}" -eq 64 ] && ok "plan id is 64 lowercase hex characters" \
+       || bad "plan id is 64 lowercase hex characters: $PLAN_ID" ;;
+esac
+
+# 3. Key order does not change the id; content does.
+REORDERED="$(printf '%s' "$PLAN" | jq -c '{env: .env, migrations: .migrations, services: .services, images: .images, expiresAt: .expiresAt, createdAt: .createdAt, schemaVersion: .schemaVersion}')"
+REORDERED_ID="$(plan_id_of_text "$REORDERED")"
+[ "$PLAN_ID" = "$REORDERED_ID" ] && ok "key order does not change the plan id" \
+  || bad "key order does not change the plan id: $PLAN_ID vs $REORDERED_ID"
+CHANGED_ID="$(plan_id_of_text "$(make_plan "$CREATE_AT" "$EXPIRE_AT" '[{"service":"backend","action":"noop"}]')")"
+[ "$PLAN_ID" != "$CHANGED_ID" ] && ok "changed content changes the plan id" \
+  || bad "changed content changes the plan id"
+
+# 4. The stored file round-trips to its own id.
+STORED_ID="$(write_release_plan "$PLAN")"
+PLAN_FILE="$(plan_file_for_id "$STORED_ID")"
+[ -f "$PLAN_FILE" ] && ok "plan file is written under release-notes/" \
+  || bad "plan file is written under release-notes/"
+[ "$(plan_id_of_file "$PLAN_FILE")" = "$STORED_ID" ] && ok "stored plan hashes to its id" \
+  || bad "stored plan hashes to its id"
+[ "$(sha256_text <"$PLAN_FILE")" = "$STORED_ID" ] && ok "the stored bytes are canonical" \
+  || bad "the stored bytes are canonical"
+
+# 5. Expiry is a hard refusal: past is expired, future is not.
+EXPIRED_PLAN="$(make_plan "2020-01-01T00:00:00Z" "2020-01-02T00:00:00Z" "$SERVICES")"
+EXPIRED_ID="$(write_release_plan "$EXPIRED_PLAN")"
+plan_is_expired "$(plan_file_for_id "$EXPIRED_ID")"
+[ "$?" -eq 0 ] && ok "a past expiresAt is expired" || bad "a past expiresAt is expired"
+plan_is_expired "$PLAN_FILE"
+[ "$?" -eq 1 ] && ok "a future expiresAt is still valid" || bad "a future expiresAt is still valid"
+
+# 6. State drift is a body mismatch, not a timestamp mismatch.
+plan_body_matches="$( [ "$(plan_body_of_file "$PLAN_FILE")" = "$(plan_body_of_text "$PLAN")" ] && echo yes || echo no )"
+[ "$plan_body_matches" = "yes" ] && ok "identical facts match" || bad "identical facts match"
+DRIFT_PLAN="$(make_plan "$CREATE_AT" "$EXPIRE_AT" '[{"service":"backend","action":"create"}]')"
+[ "$(plan_body_of_file "$PLAN_FILE")" != "$(plan_body_of_text "$DRIFT_PLAN")" ] \
+  && ok "changed service actions are state drift" || bad "changed service actions are state drift"
+
+# 7. Validation accepts a valid plan and rejects an expired one.
+validate_output="$(
+  INSTALL_DIR="$TMP" bash -c 'source "$1"; validate_release_plan "$2"' _ "$LIB" "$STORED_ID"
+)"
+[ "$validate_output" = "$PLAN_FILE" ] && ok "a valid plan passes validation" \
+  || bad "a valid plan passes validation: $validate_output"
+if (INSTALL_DIR="$TMP" bash -c 'source "$1"; validate_release_plan "$2"' _ "$LIB" "$EXPIRED_ID") >/dev/null 2>&1; then
+  bad "an expired plan is rejected"
+else
+  ok "an expired plan is rejected"
+fi
+
+# 8. A plan id is single-use once the event log records it.
+printf '{"planId":"%s"}\n' "$STORED_ID" >"$TMP/deploy-events.jsonl"
+plan_is_executed "$STORED_ID"
+[ "$?" -eq 0 ] && ok "recorded plan is executed" || bad "recorded plan is executed"
+plan_is_executed "$(printf '%064d' 0 | tr 0 f)"
+[ "$?" -eq 1 ] && ok "unrecorded plan is not executed" || bad "unrecorded plan is not executed"
+if (INSTALL_DIR="$TMP" bash -c 'source "$1"; validate_release_plan "$2"' _ "$LIB" "$STORED_ID") >/dev/null 2>&1; then
+  bad "an executed plan is rejected (replay)"
+else
+  ok "an executed plan is rejected (replay)"
+fi
+
+# 9. A tampered file no longer matches its id.
+TAMPERED="$TMP/tampered.json"
+jq '.services = []' "$PLAN_FILE" >"$TAMPERED"
+cp "$TAMPERED" "$PLAN_FILE"
+if (INSTALL_DIR="$TMP" bash -c 'source "$1"; validate_release_plan "$2"' _ "$LIB" "$STORED_ID") >/dev/null 2>&1; then
+  bad "a tampered plan file is rejected"
+else
+  ok "a tampered plan file is rejected"
+fi
+
+# 10. Approval is an external signal: required means both fields, an explicit
+#    false means no approval block, and a host that declares nothing defaults
+#    to required (fail closed).
+cat >"$TMP/env-required.json" <<'JSON'
+{"approvalRequired": true}
+JSON
+cat >"$TMP/env-default.json" <<'JSON'
+{"secretId": "app/prod/env"}
+JSON
+cat >"$TMP/env-open.json" <<'JSON'
+{"approvalRequired": false}
+JSON
+if (source "$LIB"; DEPLOY_APPROVED_BY= DEPLOY_APPROVAL_REF= release_plan_approval "$TMP/env-required.json") \
+  >/dev/null 2>&1; then
+  bad "approvalRequired rejects a missing approval"
+else
+  ok "approvalRequired rejects a missing approval"
+fi
+approval="$(
+  source "$LIB"
+  DEPLOY_APPROVED_BY="alice" DEPLOY_APPROVAL_REF="run-42" release_plan_approval "$TMP/env-required.json"
+)"
+[ "$(printf '%s' "$approval" | jq -r '[.by, .ref, (.at | length > 0)] | @csv')" = '"alice","run-42",true' ] \
+  && ok "approval records by, ref and at" || bad "approval records by, ref and at: $approval"
+if (source "$LIB"; DEPLOY_APPROVED_BY= DEPLOY_APPROVAL_REF= release_plan_approval "$TMP/env-default.json") \
+  >/dev/null 2>&1; then
+  bad "an undeclared approvalRequired fails closed"
+else
+  ok "an undeclared approvalRequired fails closed"
+fi
+approval="$(
+  source "$LIB"
+  release_plan_approval "$TMP/env-open.json"
+)"
+[ -z "$approval" ] && ok "an explicit approvalRequired false opts out" \
+  || bad "an explicit approvalRequired false opts out: $approval"
+
+# 11. The approved plan, not the caller, decides the images apply pins.
+write_release_plan "$PLAN" >/dev/null
+cp "$PLAN_FILE" "$TMP/plan.json"
+write_plan_override "$TMP/plan.json" "$TMP/override.yml" && ok "an image change renders an override" \
+  || bad "an image change renders an override"
+result="$(awk -F'"' '/image:/{print $2; exit}' "$TMP/override.yml" 2>/dev/null || true)"
+[ "$result" = "repo/app@sha256:bbb" ] && ok "override pins the approved target" \
+  || bad "override pins the approved target: $result"
+result="$(plan_image_writes "$TMP/plan.json" | cut -f1,2 | tr '\t' '|')"
+[ "$result" = "backendImageTag|repo/app@sha256:bbb" ] && ok "write-back maps the service to its config key" \
+  || bad "write-back maps the service to its config key: $result"
+
+if [ "$failures" -eq 0 ]; then
+  echo "all release plan tests passed"
+else
+  echo "$failures release plan test(s) failed" >&2
+  exit 1
+fi
