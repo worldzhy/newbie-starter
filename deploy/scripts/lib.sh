@@ -343,6 +343,41 @@ wait_for_services_ready() {
   done
 }
 
+# --- Deployment plumbing never reaches a container (ADR-093 D4/D5) ---
+#
+# The four image references, the ECR prefix, the app name and the AWS region are
+# interpolation inputs for compose: the entry script exports them out of
+# deploy.config.json and nothing writes them to a file. They are not application
+# config, so a container that carries one is reading a file or an env list it
+# should not — and would be recreated by an unrelated release. The check runs
+# after convergence because only the running containers show what actually got
+# through; it lives here rather than in `doctor`, which cannot see the host's
+# containers (ADR-093 addendum: check placement).
+
+PLUMBING_ENV_KEYS="BACKEND_IMAGE WEB_SCANNER_IMAGE PENETRATION_RUNNER_IMAGE FRONTEND_IMAGE ECR_REPOSITORY_PREFIX APP_NAME AWS_REGION"
+
+# container_env_keys CONTAINER_ID — echo one "KEY" per environment variable.
+container_env_keys() {
+  docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null | cut -d= -f1
+}
+
+# assert_no_plumbing_env SERVICE... — fail the release when a container of the
+# stack carries a deployment plumbing key. Exited one-shots count: they read the
+# same env surface as the service they belong to.
+assert_no_plumbing_env() {
+  local svc cid key keys leaked=""
+  for svc in "$@"; do
+    cid="$(newest_container "$svc")"
+    [ -n "$cid" ] || continue
+    keys="$(container_env_keys "$cid")"
+    for key in $PLUMBING_ENV_KEYS; do
+      printf '%s\n' "$keys" | grep -qx "$key" || continue
+      leaked="$leaked $svc:$key"
+    done
+  done
+  [ -z "$leaked" ] || ready_fail "deployment plumbing reached the container env (ADR-093 D4):$leaked"
+}
+
 # report_deploy_failure CODE LINE — print the failing context plus the tail of
 # every one-shot container's log, then exit with the original code. Output is
 # bounded (40 + 80 lines per service) because SSM truncates plugin output at

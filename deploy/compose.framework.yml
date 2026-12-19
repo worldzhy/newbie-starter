@@ -68,14 +68,17 @@ services:
     restart: unless-stopped
     # UI-less hosts run without the "ui" profile; see the header comment.
     profiles: ["ui"]
-    # Runtime env for the Node server (e.g. reporter tokens consumed by
-    # Next.js instrumentation). NEXT_PUBLIC_* values are build-time inlined
-    # and unaffected by this — see the host's frontend Dockerfile build-args.
-    env_file:
-      - ./.env
+    # Runtime env for the Node server. NEXT_PUBLIC_* values are build-time
+    # inlined; the two keys below are the frontend framework's own supervision
+    # contract (instrumentation.ts reads them), so they belong with the service.
+    # Product keys the server reads at request time are host knowledge: the host
+    # adds them under `frontend: environment:` in compose.application.yml
+    # (ADR-093 D4). The container never reads the whole .env.
     environment:
       - PORT=3001
       - HOSTNAME=0.0.0.0
+      - HEARTBEAT_ENDPOINT=${HEARTBEAT_ENDPOINT:-}
+      - HEARTBEAT_TOKEN=${HEARTBEAT_TOKEN:-}
     expose:
       - "3001"
     healthcheck:
