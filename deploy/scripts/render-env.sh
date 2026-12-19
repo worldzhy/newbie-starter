@@ -25,10 +25,8 @@ ACME_EMAIL="$(json_val "$ENV_CONFIG" acmeEmail)"
 # Per-service references (ADR-080, ADR-092 D3): deploy.sh, start.sh and this
 # script resolve the same values so .env and the compose images stay on one
 # release.
-resolve_image_tags "$DEPLOY_CONFIG"
-ECR_PREFIX="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
-APP_NAME="$(json_val "$DEPLOY_CONFIG" appName)"
-REGION="$(resolve_region "$DEPLOY_CONFIG")"
+export_deploy_env "$DEPLOY_CONFIG"
+REGION="$AWS_REGION"
 
 mkdir -p "$INSTALL_DIR"
 TMP_JSON="$(mktemp)"
@@ -46,21 +44,10 @@ jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' \
   "$TMP_JSON" > "$INSTALL_DIR/.env"
 chmod 600 "$INSTALL_DIR/.env"
 
-# Deployment plumbing goes to its own file (ADR-093 D4): compose reads it only
-# as an interpolation source (`--env-file`), so these keys never appear in a
-# container's environment. Interpolation covers ${APP_NAME} (project name), the
-# four complete image references (ADR-008 amendment: no prefix, app name or tag
-# assembled in compose) and ${AWS_REGION} for the backup container.
-cat > "$INSTALL_DIR/.env.deploy" <<EOF
-ECR_REPOSITORY_PREFIX=$ECR_PREFIX
-BACKEND_IMAGE=$BACKEND_IMAGE
-WEB_SCANNER_IMAGE=$WEB_SCANNER_IMAGE
-PENETRATION_RUNNER_IMAGE=$PENETRATION_RUNNER_IMAGE
-FRONTEND_IMAGE=$FRONTEND_IMAGE
-AWS_REGION=$REGION
-APP_NAME=$APP_NAME
-EOF
-chmod 600 "$INSTALL_DIR/.env.deploy"
+# Deployment plumbing is not written to any file (ADR-093 amendment A): the
+# entry scripts export the four image references, ECR prefix, region and app
+# name out of deploy.config.json, and compose interpolates them from the process
+# environment. This script only needs ${APP_NAME} locally for the project name.
 
 if [ ! -f "$INSTALL_DIR/Caddyfile.tmpl" ]; then
   echo "Caddyfile.tmpl missing; run start.sh first to extract deploy assets" >&2
@@ -91,4 +78,4 @@ sed -e "s|__SITE_DOMAIN__|$(sed_escape "${SITE_DOMAIN}")|g" \
   "$INSTALL_DIR/Caddyfile.tmpl" > "$INSTALL_DIR/Caddyfile"
 chmod 644 "$INSTALL_DIR/Caddyfile"
 
-echo "rendered .env ($(wc -l < "$INSTALL_DIR/.env") keys), .env.deploy ($(wc -l < "$INSTALL_DIR/.env.deploy") keys) and Caddyfile for ${SITE_DOMAIN}"
+echo "rendered .env ($(wc -l < "$INSTALL_DIR/.env") keys) and Caddyfile for ${SITE_DOMAIN}"

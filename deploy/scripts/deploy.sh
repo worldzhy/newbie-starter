@@ -35,9 +35,8 @@ REGION="$(resolve_region "$DEPLOY_CONFIG")"
 # resolved values are exported so every compose call below — including the
 # child render-env.sh — sees the same release instead of the .env written by
 # the previous one.
-resolve_image_tags "$DEPLOY_CONFIG"
-REGISTRY="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
-APP_NAME="$(json_val "$DEPLOY_CONFIG" appName)"
+export_deploy_env "$DEPLOY_CONFIG"
+REGISTRY="$ECR_REPOSITORY_PREFIX"
 init_compose
 install_failure_trap
 

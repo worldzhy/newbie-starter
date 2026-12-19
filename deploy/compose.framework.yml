@@ -1,24 +1,24 @@
-# Production stack for the app — framework layer (ADR-008 D1).
+# Production stack for the app — framework layer (ADR-008 D1, ADR-093).
 #
-# This file owns only the framework services: postgres (+ its migrator),
-# backend, caddy and the optional frontend. Module-derived services live in
-# compose.modules.yml (rendered by `newbie modules apply` — do not hand-edit), and
-# host-private services/overrides live in compose.application.yml (host-owned,
-# never touched by tooling). Scripts always run docker compose with the three
-# -f flags in that order; compose merges depends_on across files, so the
-# module layer can attach to backend while this layer never references
-# anything above it.
+# This file owns only stateless framework services: backend, caddy and the
+# optional frontend. Datastore services (postgres, redis, mongo, clickhouse and
+# their migrators) live in the host-owned compose.datastores.yml, which the
+# framework scaffolds once and never overwrites. Host-private services live in
+# compose.application.yml (host-owned, never touched by tooling). Scripts always
+# run docker compose with the three -f flags in that order: framework,
+# datastores, application.
 #
 # Runs on a single EC2 host behind Caddy. Only Caddy publishes host ports
 # (80/443); every other service is reachable only on the network compose
-# creates for the project. Variables are interpolated from .env in this directory, rendered
-# by scripts/render-env.sh: app keys come from the Secrets Manager secret
-# (env.config.json); deployment plumbing (the four complete image references
-# BACKEND_IMAGE / WEB_SCANNER_IMAGE / PENETRATION_RUNNER_IMAGE / FRONTEND_IMAGE,
-# AWS_REGION, ECR_REPOSITORY_PREFIX) comes from deploy.config.json (ADR-006 C1,
-# ADR-080, ADR-008 amendment). An image reference is one opaque string — tag or
-# digest, never assembled here. Data directories use paths relative to this
-# file's directory — no host literals here.
+# creates for the project. Variables come from two sources: app keys from .env
+# (rendered by scripts/render-env.sh out of the Secrets Manager secret), and
+# deployment plumbing (the four complete image references BACKEND_IMAGE /
+# WEB_SCANNER_IMAGE / PENETRATION_RUNNER_IMAGE / FRONTEND_IMAGE, AWS_REGION,
+# ECR_REPOSITORY_PREFIX, APP_NAME) exported by the entry script from
+# deploy.config.json (ADR-006 C1, ADR-080, ADR-093 amendment A). Deployment keys
+# are never written to a file and never reach a container. An image reference is
+# one opaque string — tag or digest, never assembled here. Data directories use
+# paths relative to each file's directory — no host literals here.
 #
 # UI-less hosts: the frontend is gated behind the "ui" profile and caddy's
 # depends_on marks it `required: false` (compose >= 2.24), so the merged
@@ -35,37 +35,6 @@
 name: ${APP_NAME}
 
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    env_file:
-      - ./.env
-    volumes:
-      - ./data/postgres:/var/lib/postgresql/data
-    labels:
-      # backup.sh discovers backup engines from this label (ADR-008 D5).
-      newbie.backup-engine: postgres
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  postgres-migrate:
-    image: ${BACKEND_IMAGE}
-    restart: "no"
-    env_file:
-      - ./.env
-    # Schema changes ship as versioned migrations (prisma/migrations/**), applied
-    # forward on every release. Create them with `prisma migrate dev`; never use
-    # `prisma db push` in an automated path (ADR-036). A host without any
-    # committed migration deploys a no-op here — the CI drift guard is what
-    # catches that.
-    command: ["npx", "prisma", "migrate", "deploy"]
-    depends_on:
-      postgres:
-        condition: service_healthy
-
   backend:
     image: ${BACKEND_IMAGE}
     restart: unless-stopped
@@ -84,8 +53,10 @@ services:
       timeout: 5s
       retries: 3
       start_period: 40s
-    # Module-derived depends_on entries (datastore health, <key>-migrate
-    # completion) merge in from compose.modules.yml at runtime.
+    # Optional datastore dependencies cannot be declared here: compose rejects a
+    # depends_on target that no file defines, and `required: false` only covers
+    # profile-gated services. A host that enables redis / mongo / clickhouse
+    # extends this map in its own compose.datastores.yml (ADR-093 amendment C).
     depends_on:
       postgres-migrate:
         condition: service_completed_successfully

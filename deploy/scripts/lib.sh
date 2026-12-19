@@ -229,7 +229,9 @@ extract_deploy_assets() {
   mkdir -p "${install_dir}/.deploy-new"
   docker cp "${cid}:/deploy/." "${install_dir}/.deploy-new/"
   cp "${install_dir}/.deploy-new/compose.framework.yml" "${install_dir}/compose.framework.yml"
-  cp "${install_dir}/.deploy-new/compose.modules.yml" "${install_dir}/compose.modules.yml"
+  # compose.datastores.yml belongs to the host (ADR-093): the image carries no
+  # copy, and an existing file is never overwritten. compose.modules.yml retired
+  # with the same ADR, so it is no longer extracted either.
   install_compose_application "${install_dir}/.deploy-new/compose.application.yml" \
     "${install_dir}/compose.application.yml"
   cp "${install_dir}/.deploy-new/Caddyfile.tmpl" "${install_dir}/Caddyfile.tmpl"
@@ -499,18 +501,27 @@ resolve_region() {
   echo "$region"
 }
 
-# init_compose — build the compose command shared by every script (ADR-093 D2,
-# D4). The layers merge in a fixed order; interpolation reads .env (application
-# keys) and, once render-env.sh has written it, .env.deploy (deployment
-# plumbing). Deployment keys never reach a container because they are not
-# loaded through env_file — only interpolated.
-#
-# .env.deploy is absent on the very first `compose pull` of a host (start.sh
-# pulls the backend image before deploy assets are extracted), so it is added
-# only when present. doctor rejects a missing file on an installed host.
+# export_deploy_env CONFIG — export every deployment key the compose model
+# interpolates. Nothing is written to a file (ADR-093 amendment A): the process
+# environment is the only channel, so a missing value fails the compose call
+# instead of interpolating to empty.
+export_deploy_env() {
+  local file="$1"
+  resolve_image_tags "$file"
+  APP_NAME="$(json_val "$file" appName)"
+  export APP_NAME
+  ECR_REPOSITORY_PREFIX="$(json_val "$file" ecrRepositoryPrefix)"
+  export ECR_REPOSITORY_PREFIX
+  AWS_REGION="$(resolve_region "$file")"
+  export AWS_REGION
+}
+
+# init_compose — build the compose command shared by every script (ADR-093 D2).
+# Three layers merge in a fixed order; datastore services live in the host's
+# compose.datastores.yml, so no module-rendered layer exists any more.
+# Interpolation reads .env (application keys) plus the deployment keys the entry
+# script exported from deploy.config.json — deployment plumbing is never written
+# to a file and never reaches a container.
 init_compose() {
-  COMPOSE="docker compose --project-directory ${INSTALL_DIR} -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.modules.yml -f ${INSTALL_DIR}/compose.application.yml --env-file ${INSTALL_DIR}/.env"
-  if [ -f "${INSTALL_DIR}/.env.deploy" ]; then
-    COMPOSE="$COMPOSE --env-file ${INSTALL_DIR}/.env.deploy"
-  fi
+  COMPOSE="docker compose --project-directory ${INSTALL_DIR} -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.datastores.yml -f ${INSTALL_DIR}/compose.application.yml --env-file ${INSTALL_DIR}/.env"
 }

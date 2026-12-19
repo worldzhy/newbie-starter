@@ -15,16 +15,18 @@
 # /var/log/<app>-backup.log by cron.
 #
 # Engine discovery (ADR-008 D5): every datastore service in the merged
-# compose model carries a `newbie.backup-engine` label (rendered from the CLI
-# datastore registry for module services; pinned on postgres in
-# compose.framework.yml). This script holds no engine list — adding an engine
-# is a registry mapping plus one backup_<engine>() function below, with zero
-# changes to the discovery or dispatch logic.
+# compose model carries a `newbie.backup-engine` label (declared on each service
+# in the host-owned compose.datastores.yml). This script holds no engine list —
+# adding an engine is one label plus one backup_<engine>() function below, with
+# zero changes to the discovery or dispatch logic.
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Image references come from deploy.config.json and are exported for compose
+# interpolation; nothing is written to a file (ADR-093 amendment A).
+export_deploy_env "$INSTALL_DIR/deploy.config.json"
 init_compose
 REGION="$(resolve_region "$INSTALL_DIR/deploy.config.json")"
 # Environment suffix for the BackupFailure metric dimension. Derived from the
@@ -39,7 +41,8 @@ env_value() {
 }
 
 BUCKET="$(env_value BACKUP_BUCKET)"
-APP_NAME="$(env_value APP_NAME)"
+# APP_NAME / AWS_REGION come from export_deploy_env (deploy.config.json) — the
+# deployment keys are never written into .env (ADR-093 amendment A).
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # Ephemeral per-run temp dir; never persists past the script exit. Plaintext
