@@ -30,8 +30,10 @@ mkdir -p "$INSTALL_DIR"
 
 # `.env` is the rendered cache of the secret (ADR-093 D4, ADR-094 补记 C): one
 # transform, shared with `deploy.sh --plan` / `--apply` through lib.sh, so a plan
-# and the deploy it approves can never render different files.
-render_env_file "$(env_secret_json)" "$INSTALL_DIR/.env"
+# and the deploy it approves can never render different files. The secret is
+# loaded in this shell so a failed read aborts before the file is touched.
+load_env_secret
+render_env_file "$ENV_SECRET_JSON" "$INSTALL_DIR/.env"
 
 # Deployment plumbing is not written to any file (ADR-093 amendment A): the
 # entry scripts export the four image references, ECR prefix, region and app

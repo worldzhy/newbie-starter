@@ -208,6 +208,50 @@ grep -qxF 'MULTI=line1\nline2' "$TMP/.env" && ok "the env render escapes newline
 [ "$(ls -l "$TMP/.env" | cut -c1-10)" = "-rw-------" ] && ok "the env render keeps the secret private" \
   || bad "the env render keeps the secret private: $(ls -l "$TMP/.env" | cut -c1-10)"
 
+# 15. The hash model inlines the resolved env: `config --hash` hashes before
+#     env_file resolution while the container label carries the resolved value,
+#     so env_file services would never compare equal (R113-02).
+OVERLAY_MODEL='{"services":{"backend":{"environment":{"A":"1","Q":"a:b\"c"}},"caddy":{}}}'
+OVERLAY="$(env_normalized_overlay "$OVERLAY_MODEL")"
+printf '%s\n' "$OVERLAY" | grep -qxF '    env_file: !reset []' \
+  && ok "the overlay drops every env_file" || bad "the overlay drops every env_file"
+result="$(printf '%s\n' "$OVERLAY" | grep -c '^    environment:$' || true)"
+[ "$result" = "1" ] && ok "the overlay inlines only the services that carry env" \
+  || bad "the overlay inlines only the services that carry env: $result"
+printf '%s\n' "$OVERLAY" | grep -qxF '      "Q": "a:b\"c"' \
+  && ok "the overlay quotes values YAML-safely" || bad "the overlay quotes values YAML-safely"
+
+# 16. A failed or empty secret never destroys the rendered .env (R113-01).
+mkdir -p "$TMP/bin-fail"
+cat >"$TMP/bin-fail/aws" <<'STUB'
+#!/usr/bin/env bash
+exit 254
+STUB
+chmod +x "$TMP/bin-fail/aws"
+cat >"$TMP/secret-config.json" <<'JSON'
+{"region": "us-east-1", "secretId": "app/prod/env"}
+JSON
+printf 'KEEP=1\n' >"$TMP/probe.env"
+if (
+  ENV_CONFIG="$TMP/secret-config.json" AWS_REGION=us-east-1 PATH="$TMP/bin-fail:$PATH" \
+    load_env_secret
+) >/dev/null 2>&1; then
+  bad "a failed secret read aborts the run"
+else
+  ok "a failed secret read aborts the run"
+fi
+printf 'KEEP=1\n' >"$TMP/probe.env"
+if (render_env_file "" "$TMP/probe.env") >/dev/null 2>&1; then
+  bad "an empty secret is refused"
+else
+  ok "an empty secret is refused"
+fi
+[ "$(cat "$TMP/probe.env")" = "KEEP=1" ] && ok "a refused render leaves the previous .env in place" \
+  || bad "a refused render leaves the previous .env in place"
+result="$(find "$TMP" -maxdepth 1 -name 'probe.env.*' | wc -l | tr -d ' ')"
+[ "$result" = "0" ] && ok "a refused render leaves no temporary file behind" \
+  || bad "a refused render leaves no temporary file behind: $result"
+
 if [ "$failures" -eq 0 ]; then
   echo "all release plan tests passed"
 else

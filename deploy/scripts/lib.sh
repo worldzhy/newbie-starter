@@ -388,7 +388,7 @@ assert_no_plumbing_env() {
 # the same failure would print the whole report twice. Variables do not cross
 # that boundary; a marker file named after the run's pid does (ADR-094 发现 3).
 report_deploy_failure() {
-  local code="${1:-1}" line="${2:-?}" svc cid state health exit_code shown=0 prisma_recovery=0
+  local code="${1:-1}" line="${2:-?}" svc cid state health exit_code shown=0 prisma_recovery=0 clickhouse_recovery=0
   trap - ERR
   if [ -n "${DEPLOY_FAILURE_MARKER:-}" ] && [ -e "$DEPLOY_FAILURE_MARKER" ]; then
     exit "$code"
@@ -415,7 +415,10 @@ report_deploy_failure() {
         # The recovery steps below are Prisma's: they only explain a failed
         # postgres-migrate, not an approval refusal, an expired plan, a tampered
         # plan or state drift (ADR-094 发现 3).
-        [ "$svc" = "postgres-migrate" ] && prisma_recovery=1
+        case "$svc" in
+          postgres-migrate) prisma_recovery=1 ;;
+          clickhouse-migrate) clickhouse_recovery=1 ;;
+        esac
       else
         # Long-running services only matter when they are not serving.
         [ "$state" = "running" ] && [ "$health" != "unhealthy" ] && continue
@@ -436,6 +439,16 @@ report_deploy_failure() {
         echo "     docker compose run --rm --no-deps -T postgres-migrate npx prisma migrate resolve --rolled-back <migration_name>"
         echo "  4. rerun: ${INSTALL_DIR:-<install dir>}/scripts/deploy.sh"
         echo "do not drop or rewrite data to get past a guard; it is protecting existing rows."
+      } >&2
+    fi
+    if [ "$clickhouse_recovery" -eq 1 ]; then
+      {
+        echo "--- recovery ---"
+        echo "  1. docker compose logs clickhouse-migrate   # confirm the failing statement"
+        echo "  2. select * from _clickhouse_schema_migrations order by version;"
+        echo "  3. fix the migration in the backend image as a new forward V<version> file"
+        echo "  4. publish a release, then rerun: ${INSTALL_DIR:-<install dir>}/scripts/deploy.sh"
+        echo "never edit an applied migration in place; ClickHouse migrations only move forward."
       } >&2
     fi
   fi
@@ -491,15 +504,47 @@ desired_images() {
 }
 
 # desired_service_hashes — echo "service<TAB>hash" for every service in the
-# merged compose model. `config --hash` is compose's own identity for a service
-# definition: the same value compose stores in the
-# com.docker.compose.config-hash label of the container it created, so
-# comparing the two is exactly the decision `up -d` makes. A failure is fatal —
-# the old dry-run text parser turned one into an empty plan (ADR-094 D5).
+# merged compose model. The hash has to be the value compose stores in the
+# com.docker.compose.config-hash label of the container it created, because
+# comparing the two is exactly the decision `up -d` makes. `config --hash` alone
+# is not that value for env_file services (it hashes before env_file resolution),
+# so the model is hashed through env_normalized_overlay. A failure is fatal — the
+# old dry-run text parser turned one into an empty plan (ADR-094 D5).
 desired_service_hashes() {
-  local out
-  out="$($COMPOSE config --hash '*' 2>/dev/null)" || return 1
+  local model overlay out rc
+  model="$($COMPOSE config --format json 2>/dev/null)" || return 1
+  overlay="$(mktemp "${TMPDIR:-/tmp}/deploy-env-overlay.XXXXXX")" || return 1
+  if ! env_normalized_overlay "$model" >"$overlay"; then
+    rm -f "$overlay"
+    return 1
+  fi
+  out="$($COMPOSE -f "$overlay" config --hash '*' 2>/dev/null)"
+  rc=$?
+  rm -f "$overlay"
+  [ "$rc" -eq 0 ] || return 1
   printf '%s\n' "$out" | awk 'NF == 2 { print $1 "\t" $2 }'
+}
+
+# env_normalized_overlay MODEL_JSON — write a compose overlay that replaces every
+# service's env_file with the environment the model already resolved. `config
+# --hash` hashes the definition *before* env_file resolution while the container
+# label carries the resolved value, so on compose 2.40 a service that reads
+# `env_file: ./.env` never compares equal: the plan reported it as `recreate` on
+# every run and stayed blind to env changes (R113-02/R113-04). Inlining the
+# resolved env makes the model hash and the label the same fact, so both an env
+# change and a compose edit show up as one recreate. `!reset` needs compose
+# >= 2.24, the same floor the profile-gated frontend already requires.
+env_normalized_overlay() {
+  printf '%s' "$1" | jq -r '
+    "services:",
+    (.services | to_entries[]
+     | "  \(.key|@json):",
+       "    env_file: !reset []",
+       (if ((.value.environment // {}) | length) > 0
+        then "    environment:",
+             (.value.environment | to_entries[]
+              | "      \(.key|@json): \(.value|@json)")
+        else empty end))'
 }
 
 # current_service_json SERVICE — echo the newest container of SERVICE as
@@ -678,20 +723,29 @@ clickhouse_pending_migrations_json() {
 # and `--apply` re-renders `.env` before it converges, so planning against the
 # previous render would approve one model and execute another (ADR-094 D5,
 # 补记 C). `--plan` / `--apply` therefore render `.env` from the secret before
-# they compare anything, and both go through env_secret_json so the render and
-# the plan's env fact can never come from two different reads.
+# they compare anything, and both go through load_env_secret so the render and
+# the plan's env fact come from the same read.
 
-# env_secret_json — echo the secret's JSON body, fetched once per process.
+# load_env_secret — fetch the environment secret once per run into
+# ENV_SECRET_JSON. It must be called in this shell, never inside `$(…)`: a
+# failed read has to abort the run here, because a command substitution would
+# hand the empty string to the renderer and truncate `.env` (R113-01).
+load_env_secret() {
+  [ -z "${ENV_SECRET_FETCHED:-}" ] || return 0
+  local secret_id
+  secret_id="$(json_val "$ENV_CONFIG" secretId)"
+  ENV_SECRET_JSON="$(aws --region "$AWS_REGION" secretsmanager get-secret-value \
+    --secret-id "$secret_id" --query SecretString --output text)" \
+    || die "could not read secret $secret_id"
+  [ -n "$ENV_SECRET_JSON" ] || die "secret $secret_id is empty"
+  ENV_SECRET_FETCHED=1
+}
+
+# env_secret_json — echo the secret JSON, loading it on first use. Safe in an
+# argument position once load_env_secret has run in this shell, because the
+# cache then makes the subshell copy a no-op read.
 env_secret_json() {
-  if [ -z "${ENV_SECRET_FETCHED:-}" ]; then
-    local secret_id
-    secret_id="$(json_val "$ENV_CONFIG" secretId)"
-    ENV_SECRET_JSON="$(aws --region "$AWS_REGION" secretsmanager get-secret-value \
-      --secret-id "$secret_id" --query SecretString --output text)" \
-      || die "could not read secret $secret_id"
-    [ -n "$ENV_SECRET_JSON" ] || die "secret $secret_id is empty"
-    ENV_SECRET_FETCHED=1
-  fi
+  load_env_secret
   printf '%s' "$ENV_SECRET_JSON"
 }
 
@@ -699,15 +753,28 @@ env_secret_json() {
 # compose's env_file. jq -R escapes newlines as \n; the shell never re-parses
 # these lines, they are written raw and compose reads them line by line with
 # "export KEY=VALUE" semantics. The mode is 600 because the file holds the
-# secret's values; the caller's umask is restored before returning.
+# secret's values; the caller's umask is restored before returning. The file is
+# replaced atomically: an empty secret or a failed transform must leave the
+# previous `.env` in place (R113-01).
 render_env_file() {
-  local secret="$1" dest="$2" old_umask
+  local secret="$1" dest="$2" old_umask tmp
+  [ -n "$secret" ] || die "refusing to render $dest: the secret body is empty"
   old_umask="$(umask)"
   umask 077
+  tmp="$(mktemp "${dest}.XXXXXX")" || {
+    umask "$old_umask"
+    die "cannot create a temporary file next to $dest"
+  }
   if ! printf '%s' "$secret" \
-    | jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' >"$dest"; then
+    | jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' >"$tmp"; then
+    rm -f "$tmp"
     umask "$old_umask"
     die "could not render $dest from the secret"
+  fi
+  if ! mv -f "$tmp" "$dest"; then
+    rm -f "$tmp"
+    umask "$old_umask"
+    die "could not replace $dest"
   fi
   umask "$old_umask"
   chmod 600 "$dest"
@@ -718,10 +785,11 @@ render_env_file() {
 # model is the truth (ADR-093 D4): a key only backend reads appears only there,
 # and a key no service reads lists an empty service set.
 release_plan_env_json() {
-  local secret_string keys_json services_json model
+  local secret_string keys_json services_json model secret_id
   secret_string="$(env_secret_json)"
+  secret_id="$(json_val "$ENV_CONFIG" secretId)"
   keys_json="$(printf '%s' "$secret_string" | jq -c 'keys | sort')" \
-    || die "the environment secret is not a JSON object"
+    || die "secret $secret_id is not a JSON object"
   model="$($COMPOSE config --format json 2>/dev/null)" || die "the merged compose model is unavailable"
   services_json="$(printf '%s' "$model" \
     | jq -c '[.services | to_entries[] | {service: .key, keys: ((.value.environment // {}) | keys)}]')" \

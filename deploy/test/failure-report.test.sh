@@ -58,7 +58,7 @@ install_failure_trap
 compute() { false; }
 PLAN="$(compute)"
 RUN
-  STUB_SERVICES="$1" STUB_PROBE="$2" LIB="$LIB" TMP="$TMP" \
+  STUB_SERVICES="$1" STUB_PROBE="$2" LIB="$LIB" TMP="$TMP" TMPDIR="$TMP" \
     PATH="$TMP/bin:$PATH" bash "$TMP/run.sh" 2>&1
 }
 
@@ -78,6 +78,15 @@ blocks="$(printf '%s\n' "$OUT" | grep -c -- '--- recovery ---' || true)"
 printf '%s\n' "$OUT" | grep -q 'prisma migrate resolve' \
   && ok "the recovery steps name the prisma rollback" \
   || bad "the recovery steps name the prisma rollback"
+
+# 2b. A failed clickhouse-migrate gets its own steps, never Prisma's.
+OUT="$(run_failure "clickhouse-migrate" "exited none 1")"
+printf '%s\n' "$OUT" | grep -q '_clickhouse_schema_migrations' \
+  && ok "a failed clickhouse migration prints its own recovery steps" \
+  || bad "a failed clickhouse migration prints its own recovery steps"
+printf '%s\n' "$OUT" | grep -q 'prisma migrate resolve' \
+  && bad "a failed clickhouse migration prints no Prisma steps" \
+  || ok "a failed clickhouse migration prints no Prisma steps"
 
 # 3. Any other failure prints no recovery steps: they would point at a migration
 #    that never ran (approval refusal, expired plan, state drift).

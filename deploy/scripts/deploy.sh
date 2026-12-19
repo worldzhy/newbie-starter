@@ -186,7 +186,8 @@ if [ "$MODE" = "plan" ]; then
   # state: render it first, so the plan hashes the model `--apply` will run
   # instead of the previous release's render (ADR-094 D5, 补记 C). This writes
   # one derived file and converges nothing.
-  render_env_file "$(env_secret_json)" "${INSTALL_DIR}/.env"
+  load_env_secret
+  render_env_file "$ENV_SECRET_JSON" "${INSTALL_DIR}/.env"
   PLAN="$(compute_release_plan)"
   PLAN_ID="$(write_release_plan "$PLAN")"
   # Keep stdout machine-readable: the pipeline captures the planId, the summary
@@ -221,7 +222,8 @@ if [ "$MODE" = "apply" ]; then
   # re-rendered first for the same reason as `--plan`: the comparison must be
   # between the approved model and the one this run will execute (补记 C).
   $COMPOSE pull backend >/dev/null
-  render_env_file "$(env_secret_json)" "${INSTALL_DIR}/.env"
+  load_env_secret
+  render_env_file "$ENV_SECRET_JSON" "${INSTALL_DIR}/.env"
   CURRENT_PLAN="$(compute_release_plan)"
   APPROVED_BODY="$(plan_body_of_file "$PLAN_FILE")"
   CURRENT_BODY="$(plan_body_of_text "$CURRENT_PLAN")"
