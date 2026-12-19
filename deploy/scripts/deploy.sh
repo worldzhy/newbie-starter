@@ -16,8 +16,9 @@
 # IMAGE_TAG is not read at all.
 #
 # The exit code is a readiness judgement, not just compose's (ADR-047): every
-# service in the stack must be healthy/running (one-shots must exit 0), and any
-# failure prints its own diagnostics instead of a bare exit status.
+# service in the stack must be healthy/running (one-shots must exit 0), must
+# carry no deployment plumbing key in its env (ADR-093 D4), and any failure
+# prints its own diagnostics instead of a bare exit status.
 set -eEuo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -113,6 +114,9 @@ $COMPOSE up -d
 mapfile -t deployed < <($COMPOSE ps -a --services)
 [ "${#deployed[@]}" -gt 0 ] || ready_fail "no services found after up -d; nothing to verify"
 wait_for_services_ready "${deployed[@]}"
+# Deployment plumbing is interpolation-only (ADR-093 D4): a container that
+# carries one of those keys read a file or an env list it should not.
+assert_no_plumbing_env "${deployed[@]}"
 
 # Report after the fact: what actually changed, by container identity and image
 # reference. A whole-stack convergence can replace containers another

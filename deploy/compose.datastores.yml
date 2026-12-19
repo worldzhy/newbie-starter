@@ -8,9 +8,11 @@
 # Every service fills the same seven fields:
 #   1 image      pinned tag or digest
 #   2 volumes    ./data/<key> on the left, the unchanged container path on the right
-#   3 env        what the container may read: an explicit `environment` list, or
-#                `env_file` when the service's whole config surface is the app
-#                keys; deployment plumbing never appears in either
+#   3 env        only the keys this container reads, listed explicitly under
+#                `environment`; never `env_file`, because a service reading the
+#                whole .env is recreated by every unrelated key change
+#                (ADR-093 D4). `doctor` checks the list against the engine
+#                contract, and deployment plumbing never appears here
 #   4 healthcheck readiness probe compose can wait on
 #   5 labels     newbie.backup-engine — backup.sh discovers engines from it
 #   6 migrate    a one-shot service in this file, or `none` stated in a comment
@@ -40,8 +42,13 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
-    env_file:
-      - ./.env
+    # Only the keys the server itself needs (ADR-093 D4/D5): the entrypoint
+    # creates the database and the healthcheck probes it. PRISMA_DATABASE_URL
+    # belongs to the backend image and stays out of this container.
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      POSTGRES_DB: "${POSTGRES_DB}"
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
     labels:
@@ -59,8 +66,10 @@ services:
   postgres-migrate:
     image: ${BACKEND_IMAGE}
     restart: "no"
-    env_file:
-      - ./.env
+    # prisma.config.ts reads the URL from the process env, so the URL is the
+    # migrator's whole env surface.
+    environment:
+      PRISMA_DATABASE_URL: "${PRISMA_DATABASE_URL}"
     command: ["npx", "prisma", "migrate", "deploy"]
     depends_on:
       postgres:
