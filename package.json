@@ -23,7 +23,7 @@
     "test:deploy": "bash deploy/test/image-tags.test.sh && bash deploy/test/start-boot.test.sh"
   },
   "dependencies": {
-    "@devbie/newbie": "^1.21.0",
+    "@devbie/newbie": "^1.22.0",
     "@nestjs/axios": "^12.0.2",
     "@nestjs/common": "^12.6.3",
     "@nestjs/config": "^12.1.1",
@@ -43,7 +43,7 @@
     "rxjs": "^7.8.1"
   },
   "devDependencies": {
-    "@devbie/newbie-cli": "^1.25.0",
+    "@devbie/newbie-cli": "^1.26.0",
     "@devbie/style-guide": "^1.8.0",
     "@nestjs/cli": "^12.0.15",
     "@nestjs/schematics": "^12.0.17",
