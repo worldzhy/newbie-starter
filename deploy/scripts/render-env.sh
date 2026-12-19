@@ -44,13 +44,14 @@ umask 077
 # line with "export KEY=VALUE" semantics.
 jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' \
   "$TMP_JSON" > "$INSTALL_DIR/.env"
+chmod 600 "$INSTALL_DIR/.env"
 
-# Deployment plumbing injected from deploy.config.json, not the app secret:
-# compose interpolates ${APP_NAME} into the project name and the four complete
-# image references into the service images (ADR-008 amendment: no prefix, app
-# name or tag is assembled in compose any more); ${AWS_REGION} goes into the
-# backup container's S3 region.
-cat >> "$INSTALL_DIR/.env" <<EOF
+# Deployment plumbing goes to its own file (ADR-093 D4): compose reads it only
+# as an interpolation source (`--env-file`), so these keys never appear in a
+# container's environment. Interpolation covers ${APP_NAME} (project name), the
+# four complete image references (ADR-008 amendment: no prefix, app name or tag
+# assembled in compose) and ${AWS_REGION} for the backup container.
+cat > "$INSTALL_DIR/.env.deploy" <<EOF
 ECR_REPOSITORY_PREFIX=$ECR_PREFIX
 BACKEND_IMAGE=$BACKEND_IMAGE
 WEB_SCANNER_IMAGE=$WEB_SCANNER_IMAGE
@@ -59,7 +60,7 @@ FRONTEND_IMAGE=$FRONTEND_IMAGE
 AWS_REGION=$REGION
 APP_NAME=$APP_NAME
 EOF
-chmod 600 "$INSTALL_DIR/.env"
+chmod 600 "$INSTALL_DIR/.env.deploy"
 
 if [ ! -f "$INSTALL_DIR/Caddyfile.tmpl" ]; then
   echo "Caddyfile.tmpl missing; run start.sh first to extract deploy assets" >&2
@@ -72,10 +73,8 @@ fi
 # compose model which services it actually enables; if compose cannot answer,
 # keep the shipped frontend route so a UI host never loses its frontend.
 FRONTEND_FALLBACK="reverse_proxy frontend:3001"
-if SERVICES="$(docker compose --project-directory "$INSTALL_DIR" --env-file "$INSTALL_DIR/.env" \
-  -f "$INSTALL_DIR/compose.framework.yml" \
-  -f "$INSTALL_DIR/compose.modules.yml" \
-  -f "$INSTALL_DIR/compose.application.yml" config --services 2>/dev/null)"; then
+init_compose
+if SERVICES="$($COMPOSE config --services 2>/dev/null)"; then
   printf '%s\n' "$SERVICES" | grep -qx frontend || FRONTEND_FALLBACK='respond "" 404'
 else
   echo "compose model unavailable; keeping the frontend fallback route" >&2
@@ -92,4 +91,4 @@ sed -e "s|__SITE_DOMAIN__|$(sed_escape "${SITE_DOMAIN}")|g" \
   "$INSTALL_DIR/Caddyfile.tmpl" > "$INSTALL_DIR/Caddyfile"
 chmod 644 "$INSTALL_DIR/Caddyfile"
 
-echo "rendered .env ($(wc -l < "$INSTALL_DIR/.env") keys) and Caddyfile for ${SITE_DOMAIN}"
+echo "rendered .env ($(wc -l < "$INSTALL_DIR/.env") keys), .env.deploy (7 keys) and Caddyfile for ${SITE_DOMAIN}"

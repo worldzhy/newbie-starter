@@ -498,3 +498,19 @@ resolve_region() {
   [ -n "$region" ] || die "region unresolved: set \"region\" in $file (IMDS unavailable)"
   echo "$region"
 }
+
+# init_compose — build the compose command shared by every script (ADR-093 D2,
+# D4). The layers merge in a fixed order; interpolation reads .env (application
+# keys) and, once render-env.sh has written it, .env.deploy (deployment
+# plumbing). Deployment keys never reach a container because they are not
+# loaded through env_file — only interpolated.
+#
+# .env.deploy is absent on the very first `compose pull` of a host (start.sh
+# pulls the backend image before deploy assets are extracted), so it is added
+# only when present. doctor rejects a missing file on an installed host.
+init_compose() {
+  COMPOSE="docker compose --project-directory ${INSTALL_DIR} -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.modules.yml -f ${INSTALL_DIR}/compose.application.yml --env-file ${INSTALL_DIR}/.env"
+  if [ -f "${INSTALL_DIR}/.env.deploy" ]; then
+    COMPOSE="$COMPOSE --env-file ${INSTALL_DIR}/.env.deploy"
+  fi
+}

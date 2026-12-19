@@ -19,7 +19,7 @@ REGION="$(resolve_region "$DEPLOY_CONFIG")"
 # render-env.sh writes the same values into .env as the images pulled below.
 resolve_image_tags "$DEPLOY_CONFIG"
 REGISTRY="$(json_val "$DEPLOY_CONFIG" ecrRepositoryPrefix)"
-COMPOSE="docker compose -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.modules.yml -f ${INSTALL_DIR}/compose.application.yml"
+init_compose
 
 log() { echo "[start $(date -Is)] $*"; }
 mkdir -p "$INSTALL_DIR"

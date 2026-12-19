@@ -1,0 +1,121 @@
+# Reference layout for a host's compose.datastores.yml (ADR-093 D2).
+#
+# Ownership: this file belongs to the host. The framework ships this .example
+# only — `newbie` scaffolds compose.datastores.yml once on a host that has
+# none, and never overwrites an existing file. Deploy assets extracted from
+# the backend image do not carry it.
+#
+# Four datastores, one shape. Every service fills the same seven fields:
+#   1 image         pinned tag or digest
+#   2 volumes       ./data/<key> on the left, the unchanged container path on the right
+#   3 environment   explicit list; an empty set is written as []
+#   4 healthcheck   readiness probe compose can wait on
+#   5 labels        newbie.backup-engine — backup.sh discovers engines from it
+#   6 migrate       a one-shot service in this file, or `none` stated in a comment
+#   7 limits        memory/cache caps for a shared host; state `none` when absent
+#
+# Deployment plumbing (image references, region, prefix, app name) is
+# interpolation-only: it lives in .env.deploy and is never listed here.
+#
+# Transition: until ADR-093 steps 4-7 land, mongo / redis / clickhouse are still
+# rendered by `newbie modules apply` into compose.modules.yml, and this file is
+# not part of the compose project yet.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    labels:
+      newbie.backup-engine: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # migrate: prisma migrate deploy, forward-only (ADR-036)
+  postgres-migrate:
+    image: ${BACKEND_IMAGE}
+    restart: "no"
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+    command: ["npx", "prisma", "migrate", "deploy"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # migrate: none; limits: none (append-only AOF kept inside the volume)
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes"]
+    volumes:
+      - ./data/redis:/data
+    environment: []
+    labels:
+      newbie.backup-engine: redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # migrate: none; limits: WiredTiger cache capped for a shared host
+  mongo:
+    image: mongo:8
+    restart: unless-stopped
+    command: ["mongod", "--wiredTigerCacheSizeGB", "2"]
+    volumes:
+      - ./data/mongo:/data/db
+    environment: []
+    labels:
+      newbie.backup-engine: mongodb
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # migrate: clickhouse-migrate below; limits: nofile + memory.xml mount
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8-alpine
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - ./data/clickhouse:/var/lib/clickhouse
+      - ./clickhouse/config.d/memory.xml:/etc/clickhouse-server/config.d/memory.xml:ro
+    environment:
+      - CLICKHOUSE_DB=${CLICKHOUSE_DB}
+      - CLICKHOUSE_USER=${CLICKHOUSE_USER}
+      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD}
+      - CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1
+    labels:
+      newbie.backup-engine: clickhouse
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8123/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # Forward SQL migrations, same image as the backend so they ship together.
+  clickhouse-migrate:
+    image: ${BACKEND_IMAGE}
+    restart: "no"
+    environment:
+      - CLICKHOUSE_URL=${CLICKHOUSE_URL}
+      - CLICKHOUSE_USER=${CLICKHOUSE_USER}
+      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD}
+      - CLICKHOUSE_DB=${CLICKHOUSE_DB}
+    command: ["npm", "run", "migrate:clickhouse"]
+    depends_on:
+      clickhouse:
+        condition: service_healthy

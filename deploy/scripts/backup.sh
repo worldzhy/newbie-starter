@@ -25,7 +25,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-COMPOSE="docker compose -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.modules.yml -f ${INSTALL_DIR}/compose.application.yml"
+init_compose
 REGION="$(resolve_region "$INSTALL_DIR/deploy.config.json")"
 # Environment suffix for the BackupFailure metric dimension. Derived from the
 # env secret id (<app>/<env>/env) so a staging failure never trips the
