@@ -184,6 +184,30 @@ result="$(printf '%s' "$SUMMARY" | jq -r 'has("env") or has("services")')"
 [ "$result" = "false" ] && ok "the summary carries no per-key env listing" \
   || bad "the summary carries no per-key env listing: $result"
 
+# 13. A drift refusal names the changed fact groups, unquoted (ADR-094 发现 4).
+APPROVED_BODY='{"images":[],"services":[],"migrations":{"postgres":[],"clickhouse":[]},"env":[]}'
+DRIFTED_BODY='{"images":[],"services":[{"service":"backend","action":"recreate"}],"migrations":{"postgres":[],"clickhouse":[]},"env":[{"key":"APP_KEY","services":["backend"]}]}'
+result="$(plan_changed_fields "$APPROVED_BODY" "$DRIFTED_BODY")"
+[ "$result" = "services env" ] && ok "drift names the changed fields unquoted" \
+  || bad "drift names the changed fields unquoted: [$result]"
+result="$(plan_changed_fields "$APPROVED_BODY" "$APPROVED_BODY")"
+[ -z "$result" ] && ok "identical bodies name no field" \
+  || bad "identical bodies name no field: [$result]"
+
+# 14. The env render is one transform shared with render-env.sh (ADR-094 补记 C):
+#     KEY=VALUE lines, newlines escaped, the file private, the umask restored.
+SECRET_JSON='{"APP_KEY":"plain","MULTI":"line1\nline2"}'
+before_umask="$(umask)"
+render_env_file "$SECRET_JSON" "$TMP/.env"
+[ "$(umask)" = "$before_umask" ] && ok "the env render restores the caller's umask" \
+  || bad "the env render restores the caller's umask: $(umask) != $before_umask"
+grep -qxF 'APP_KEY=plain' "$TMP/.env" && ok "the env render writes KEY=VALUE lines" \
+  || bad "the env render writes KEY=VALUE lines"
+grep -qxF 'MULTI=line1\nline2' "$TMP/.env" && ok "the env render escapes newlines" \
+  || bad "the env render escapes newlines"
+[ "$(ls -l "$TMP/.env" | cut -c1-10)" = "-rw-------" ] && ok "the env render keeps the secret private" \
+  || bad "the env render keeps the secret private: $(ls -l "$TMP/.env" | cut -c1-10)"
+
 if [ "$failures" -eq 0 ]; then
   echo "all release plan tests passed"
 else

@@ -57,10 +57,10 @@ Business code — `src/application/`, `src/modules/`, your Prisma models outside
 `deploy/scripts/deploy.sh` has three actions:
 
 - `deploy.sh` — converge the whole stack to `deploy.config.json` (unchanged default).
-- `deploy.sh --plan` — compute the release plan without touching the stack, write it to `release-notes/<planId>.json` and print the `planId`.
+- `deploy.sh --plan` — render `.env` from the secret and compute the release plan; nothing is converged. Writes `release-notes/<planId>.json` and prints the `planId`.
 - `deploy.sh --apply <planId>` — execute exactly that plan once, after validating that the file still hashes to its id, has not expired, was never executed, and still matches the host state.
 
-A plan is canonical JSON addressed by `planId = sha256(canonical plan JSON)` and carries four fact groups — image references, service actions, pending migrations and the secret-key × service mapping — but no commit list. Every fact is read from the instance (compose model, containers, databases, image payloads, Secrets Manager); any failed read aborts instead of producing an empty plan. Plans expire after 1 hour by default (`DEPLOY_PLAN_TTL_SECONDS`).
+A plan is canonical JSON addressed by `planId = sha256(canonical plan JSON)` and carries four fact groups — image references, service actions, pending migrations and the secret-key × service mapping — but no commit list. Every fact is read from the instance (compose model, containers, databases, image payloads, Secrets Manager); any failed read aborts instead of producing an empty plan. The compose model is resolved after `.env` is re-rendered from the secret, so the service actions already include the recreation an env change causes (ADR-094 amendment C). Plans expire after 1 hour by default (`DEPLOY_PLAN_TTL_SECONDS`).
 
 Approval is an external signal, not a command: `approvalRequired` in the host's `env.config.json` defaults to `true` (fail closed), so a host that needs no approval must declare `false` explicitly (staging does; prod keeps `true`). `--apply` then requires `DEPLOY_APPROVED_BY` plus `DEPLOY_APPROVAL_REF`. The event log (`deploy-events.jsonl`) records `planId` and, when present, `approval: {by, at, ref}`; `deploy.sh` remains its only writer.
 

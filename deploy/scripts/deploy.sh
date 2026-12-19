@@ -4,7 +4,7 @@
 #
 # Usage:
 #   deploy.sh                    converge to the release in deploy.config.json
-#   deploy.sh --plan             compute the release plan and write it, change nothing
+#   deploy.sh --plan             compute the release plan and write it, converge nothing
 #   deploy.sh --apply <planId>   execute an approved plan (single use)
 #
 #   The no-argument form is deliberately the only publish verb (ADR-092 D1):
@@ -16,7 +16,8 @@
 #   plan is canonical JSON addressed by its own sha256, stored at
 #   release-notes/<planId>.json, and `--apply` verifies that the file still
 #   hashes to the id, has not expired, was never executed and still describes
-#   the current host state before it changes anything.
+#   the current host state before it changes anything. Both render `.env` from
+#   the secret before computing, so the approved model is the one that runs.
 #
 # Image references are complete references held per service (ADR-080 write
 # wing, ADR-092 D3): a release injects BACKEND_IMAGE_TAG, WEB_SCANNER_IMAGE_TAG,
@@ -175,12 +176,17 @@ converge() {
   echo "=== deploy end ==="
 }
 
-# --- --plan: compute and store the plan, change nothing ----------------------
+# --- --plan: compute and store the plan, converge nothing --------------------
 if [ "$MODE" = "plan" ]; then
   # Migration facts come from the image payload, so the desired backend image
   # must be local. Pulling an image is not a deployment: no container, file or
   # config is touched.
   $COMPOSE pull backend >/dev/null
+  # `.env` is the rendered cache of the secret, not a fact about the desired
+  # state: render it first, so the plan hashes the model `--apply` will run
+  # instead of the previous release's render (ADR-094 D5, 补记 C). This writes
+  # one derived file and converges nothing.
+  render_env_file "$(env_secret_json)" "${INSTALL_DIR}/.env"
   PLAN="$(compute_release_plan)"
   PLAN_ID="$(write_release_plan "$PLAN")"
   # Keep stdout machine-readable: the pipeline captures the planId, the summary
@@ -211,16 +217,16 @@ if [ "$MODE" = "apply" ]; then
 
   # The drift check compares the approved body with a freshly computed one:
   # config edits, a manual `up`, an applied migration or a secret-key change
-  # between approval and execution all surface here as a mismatch.
+  # between approval and execution all surface here as a mismatch. `.env` is
+  # re-rendered first for the same reason as `--plan`: the comparison must be
+  # between the approved model and the one this run will execute (补记 C).
   $COMPOSE pull backend >/dev/null
+  render_env_file "$(env_secret_json)" "${INSTALL_DIR}/.env"
   CURRENT_PLAN="$(compute_release_plan)"
   APPROVED_BODY="$(plan_body_of_file "$PLAN_FILE")"
   CURRENT_BODY="$(plan_body_of_text "$CURRENT_PLAN")"
   if [ "$APPROVED_BODY" != "$CURRENT_BODY" ]; then
-    CHANGED="$(jq -n --argjson approved "$APPROVED_BODY" --argjson current "$CURRENT_BODY" '
-      ["images", "services", "migrations", "env"][] as $field
-      | select($approved[$field] != $current[$field]) | $field' | tr '\n' ' ')"
-    die "release plan $PLAN_ID no longer matches the current deploy state (changed: ${CHANGED:-unknown}); run --plan again"
+    die "release plan $PLAN_ID no longer matches the current deploy state (changed: $(plan_changed_fields "$APPROVED_BODY" "$CURRENT_BODY")); run --plan again"
   fi
 
   # Record the release this run owns before anything reads the config again.

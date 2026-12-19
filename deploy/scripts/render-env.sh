@@ -19,30 +19,19 @@ DEPLOY_CONFIG="$INSTALL_DIR/deploy.config.json"
 require_config "$ENV_CONFIG" "$ENV_CONFIG_SCHEMA" region secretId siteDomain acmeEmail
 require_config "$DEPLOY_CONFIG" "$DEPLOY_CONFIG_SCHEMA" region backendImageTag frontendImageTag ecrRepositoryPrefix appName
 
-SECRET_ID="$(json_val "$ENV_CONFIG" secretId)"
 SITE_DOMAIN="$(json_val "$ENV_CONFIG" siteDomain)"
 ACME_EMAIL="$(json_val "$ENV_CONFIG" acmeEmail)"
 # Per-service references (ADR-080, ADR-092 D3): deploy.sh, start.sh and this
 # script resolve the same values so .env and the compose images stay on one
 # release.
 export_deploy_env "$DEPLOY_CONFIG"
-REGION="$AWS_REGION"
 
 mkdir -p "$INSTALL_DIR"
-TMP_JSON="$(mktemp)"
-trap 'rm -f "$TMP_JSON"' EXIT
 
-aws --region "$REGION" secretsmanager get-secret-value \
-  --secret-id "$SECRET_ID" --query SecretString --output text > "$TMP_JSON"
-
-umask 077
-# Render KEY=VALUE lines from the JSON secret. jq -R escapes newlines as \n
-# and pipes/shell-special chars remain in value; the shell never re-parses
-# these lines — they're written raw to .env, which compose reads line by
-# line with "export KEY=VALUE" semantics.
-jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' \
-  "$TMP_JSON" > "$INSTALL_DIR/.env"
-chmod 600 "$INSTALL_DIR/.env"
+# `.env` is the rendered cache of the secret (ADR-093 D4, ADR-094 补记 C): one
+# transform, shared with `deploy.sh --plan` / `--apply` through lib.sh, so a plan
+# and the deploy it approves can never render different files.
+render_env_file "$(env_secret_json)" "$INSTALL_DIR/.env"
 
 # Deployment plumbing is not written to any file (ADR-093 amendment A): the
 # entry scripts export the four image references, ECR prefix, region and app

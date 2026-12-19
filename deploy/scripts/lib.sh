@@ -382,9 +382,20 @@ assert_no_plumbing_env() {
 # every one-shot container's log, then exit with the original code. Output is
 # bounded (40 + 80 lines per service) because SSM truncates plugin output at
 # roughly 24k, and an unbounded dump would cut the root cause off again.
+#
+# One report per failure, across subshells too: with `set -E` the ERR trap also
+# fires in the parent of a command substitution whose child already reported, so
+# the same failure would print the whole report twice. Variables do not cross
+# that boundary; a marker file named after the run's pid does (ADR-094 发现 3).
 report_deploy_failure() {
-  local code="${1:-1}" line="${2:-?}" svc cid state health exit_code shown=0
+  local code="${1:-1}" line="${2:-?}" svc cid state health exit_code shown=0 prisma_recovery=0
   trap - ERR
+  if [ -n "${DEPLOY_FAILURE_MARKER:-}" ] && [ -e "$DEPLOY_FAILURE_MARKER" ]; then
+    exit "$code"
+  fi
+  if [ -n "${DEPLOY_FAILURE_MARKER:-}" ]; then
+    : >"$DEPLOY_FAILURE_MARKER" 2>/dev/null || true
+  fi
   {
     echo
     echo "=== deploy failed: exit $code (${BASH_SOURCE[1]:-deploy.sh}:$line) ==="
@@ -401,6 +412,10 @@ report_deploy_failure() {
       if is_one_shot "$svc"; then
         # Migration/seed one-shots only matter when they failed.
         [ "$state" = "exited" ] && [ "${exit_code:-0}" -ne 0 ] || continue
+        # The recovery steps below are Prisma's: they only explain a failed
+        # postgres-migrate, not an approval refusal, an expired plan, a tampered
+        # plan or state drift (ADR-094 发现 3).
+        [ "$svc" = "postgres-migrate" ] && prisma_recovery=1
       else
         # Long-running services only matter when they are not serving.
         [ "$state" = "running" ] && [ "$health" != "unhealthy" ] && continue
@@ -412,24 +427,31 @@ report_deploy_failure() {
         docker logs --tail 80 "$cid" 2>&1 || true
       } >&2
     done
-    {
-      echo "--- recovery ---"
-      echo "  1. docker compose logs <service>   # confirm the failing statement"
-      echo "  2. select * from _prisma_migrations where finished_at is null and rolled_back_at is null;"
-      echo "  3. fix the data/guard cause, then mark the failed row rolled back:"
-      echo "     docker compose run --rm --no-deps -T postgres-migrate npx prisma migrate resolve --rolled-back <migration_name>"
-      echo "  4. rerun: ${INSTALL_DIR:-<install dir>}/scripts/deploy.sh"
-      echo "do not drop or rewrite data to get past a guard; it is protecting existing rows."
-    } >&2
+    if [ "$prisma_recovery" -eq 1 ]; then
+      {
+        echo "--- recovery ---"
+        echo "  1. docker compose logs <service>   # confirm the failing statement"
+        echo "  2. select * from _prisma_migrations where finished_at is null and rolled_back_at is null;"
+        echo "  3. fix the data/guard cause, then mark the failed row rolled back:"
+        echo "     docker compose run --rm --no-deps -T postgres-migrate npx prisma migrate resolve --rolled-back <migration_name>"
+        echo "  4. rerun: ${INSTALL_DIR:-<install dir>}/scripts/deploy.sh"
+        echo "do not drop or rewrite data to get past a guard; it is protecting existing rows."
+      } >&2
+    fi
   fi
   exit "$code"
 }
 
 # install_failure_trap — route any non-zero exit through report_deploy_failure.
 # Call once, after COMPOSE / INSTALL_DIR are set. Requires `set -E` so the trap
-# also fires inside functions.
+# also fires inside functions. The marker lives in TMPDIR under this run's pid,
+# which every subshell of the run shares.
 install_failure_trap() {
   DEPLOY_FAILURE_TRAP=1
+  DEPLOY_FAILURE_MARKER="${DEPLOY_FAILURE_MARKER:-${TMPDIR:-/tmp}/deploy-failure-$$}"
+  # A pid can be reused after a reboot; a stale marker would silence the first
+  # failure of this run.
+  rm -f "$DEPLOY_FAILURE_MARKER" 2>/dev/null || true
   trap 'report_deploy_failure "$?" "$LINENO"' ERR
 }
 
@@ -649,18 +671,57 @@ clickhouse_pending_migrations_json() {
   fi
 }
 
+# --- The environment secret: one read, one render (ADR-093, ADR-094) ---
+#
+# The secret is the desired env surface; `.env` at the install root is only its
+# rendered cache for compose. A plan must describe the model `--apply` will run,
+# and `--apply` re-renders `.env` before it converges, so planning against the
+# previous render would approve one model and execute another (ADR-094 D5,
+# 补记 C). `--plan` / `--apply` therefore render `.env` from the secret before
+# they compare anything, and both go through env_secret_json so the render and
+# the plan's env fact can never come from two different reads.
+
+# env_secret_json — echo the secret's JSON body, fetched once per process.
+env_secret_json() {
+  if [ -z "${ENV_SECRET_FETCHED:-}" ]; then
+    local secret_id
+    secret_id="$(json_val "$ENV_CONFIG" secretId)"
+    ENV_SECRET_JSON="$(aws --region "$AWS_REGION" secretsmanager get-secret-value \
+      --secret-id "$secret_id" --query SecretString --output text)" \
+      || die "could not read secret $secret_id"
+    [ -n "$ENV_SECRET_JSON" ] || die "secret $secret_id is empty"
+    ENV_SECRET_FETCHED=1
+  fi
+  printf '%s' "$ENV_SECRET_JSON"
+}
+
+# render_env_file SECRET_JSON DEST — write the secret as KEY=VALUE lines for
+# compose's env_file. jq -R escapes newlines as \n; the shell never re-parses
+# these lines, they are written raw and compose reads them line by line with
+# "export KEY=VALUE" semantics. The mode is 600 because the file holds the
+# secret's values; the caller's umask is restored before returning.
+render_env_file() {
+  local secret="$1" dest="$2" old_umask
+  old_umask="$(umask)"
+  umask 077
+  if ! printf '%s' "$secret" \
+    | jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' >"$dest"; then
+    umask "$old_umask"
+    die "could not render $dest from the secret"
+  fi
+  umask "$old_umask"
+  chmod 600 "$dest"
+}
+
 # release_plan_env_json — echo [{key, services}] for every key in the Secrets
 # Manager secret and the services whose resolved compose model reads it. The
 # model is the truth (ADR-093 D4): a key only backend reads appears only there,
 # and a key no service reads lists an empty service set.
 release_plan_env_json() {
-  local secret_id secret_string keys_json services_json model
-  secret_id="$(json_val "$ENV_CONFIG" secretId)"
-  secret_string="$(aws --region "$AWS_REGION" secretsmanager get-secret-value \
-    --secret-id "$secret_id" --query SecretString --output text)" \
-    || die "could not read secret $secret_id"
+  local secret_string keys_json services_json model
+  secret_string="$(env_secret_json)"
   keys_json="$(printf '%s' "$secret_string" | jq -c 'keys | sort')" \
-    || die "secret $secret_id is not a JSON object"
+    || die "the environment secret is not a JSON object"
   model="$($COMPOSE config --format json 2>/dev/null)" || die "the merged compose model is unavailable"
   services_json="$(printf '%s' "$model" \
     | jq -c '[.services | to_entries[] | {service: .key, keys: ((.value.environment // {}) | keys)}]')" \
@@ -791,6 +852,16 @@ plan_body_of_file() {
 
 plan_body_of_text() {
   printf '%s' "$1" | jq -S -c '{images: .images, services: .services, migrations: .migrations, env: .env}'
+}
+
+# plan_changed_fields APPROVED CURRENT — echo the fact groups whose content
+# differs, space separated, for the drift refusal message. Field names stay
+# unquoted: `changed: services`, not `changed: "services"` (ADR-094 发现 4).
+plan_changed_fields() {
+  jq -nr --argjson approved "$1" --argjson current "$2" '
+    ["images", "services", "migrations", "env"] as $fields
+    | [$fields[] as $field | select($approved[$field] != $current[$field]) | $field]
+    | join(" ")'
 }
 
 # plan_is_expired FILE — 0 expired, 1 still valid, 2 unreadable.
