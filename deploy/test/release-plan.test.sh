@@ -24,8 +24,11 @@ bad() {
 
 source "$LIB"
 
+# The "still valid" fixtures must stay in the future for as long as this test
+# exists: a literal near-term date turns the suite red months later for a reason
+# unrelated to the code under test.
 CREATE_AT="2026-12-19T00:00:00Z"
-EXPIRE_AT="2026-12-20T00:00:00Z"
+EXPIRE_AT="2099-01-01T00:00:00Z"
 IMAGES='[{"service":"backend","from":"repo/app@sha256:aaa","to":"repo/app@sha256:bbb"}]'
 SERVICES='[{"service":"backend","action":"recreate"}]'
 MIGRATIONS='{"postgres":["20261219000000_add"],"clickhouse":["20261219000000"]}'
@@ -169,6 +172,16 @@ result="$(awk -F'"' '/image:/{print $2; exit}' "$TMP/override.yml" 2>/dev/null |
 result="$(plan_image_writes "$TMP/plan.json" | cut -f1,2 | tr '\t' '|')"
 [ "$result" = "backendImageTag|repo/app@sha256:bbb" ] && ok "write-back maps the service to its config key" \
   || bad "write-back maps the service to its config key: $result"
+# The override has to be a compose file, not a string that merely contains the
+# right digest: `services:` must be a mapping key on its own line. Concatenating
+# the key with the first service produced `services:  backend:` and compose
+# refused to parse the file, which only surfaces on a plan that changes an image.
+result="$(head -n 1 "$TMP/override.yml")"
+[ "$result" = "services:" ] && ok "the override opens with the services mapping key" \
+  || bad "the override opens with the services mapping key: $result"
+result="$(grep -c '^    image: "repo/app@sha256:bbb"$' "$TMP/override.yml")"
+[ "$result" = "1" ] && ok "the override pins one image line per planned service" \
+  || bad "the override pins one image line per planned service: $result"
 
 # 12. The notification summary is one machine-readable line of counts; the full
 #     plan stays in the event log and the SSM output (ADR-094 amendment B).

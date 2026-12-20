@@ -991,7 +991,7 @@ write_plan_override() {
   local plan_file="$1" out="$2" count
   count="$(jq -r '.images | length' "$plan_file")" || die "could not read $plan_file"
   [ "$count" -gt 0 ] || return 1
-  jq -r '"services:" + ([.images[] | "  \(.service):\n    image: \"\(.to)\""] | join("\n"))' \
+  jq -r '"services:\n" + ([.images[] | "  \(.service):\n    image: \"\(.to)\""] | join("\n"))' \
     "$plan_file" >"$out" || die "could not write $out"
 }
 
