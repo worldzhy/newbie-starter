@@ -93,7 +93,7 @@
         "restart": { "enum": ["no", "always", "unless-stopped", "on-failure"] },
         "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
         "env": {
-          "description": "Keys this container reads. Values come from the environment secret; a declared key the secret lacks fails the plan, so optional keys stay out of the list.",
+          "description": "Keys this container reads. Values come from the environment secret; a declared key the secret lacks fails the release, so optional keys stay out of the list.",
           "type": "array",
           "items": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
           "uniqueItems": true

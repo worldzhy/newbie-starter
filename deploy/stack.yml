@@ -17,13 +17,13 @@
 #                   CI resolves its digest. Either form may be replaced by a
 #                   `{ dev, staging, production }` map when they differ.
 #   migration       release fact: `prisma` | `forward-sql` | `none`. Anything
-#                   other than `none` makes the plan require a human approval,
-#                   in every environment (ADR-096 D7).
+#                   other than `none` makes the release require a human
+#                   approval, in every environment (ADR-096 D7).
 #   restart         shape: `"no"` marks a one-shot row.
 #   command         shape: container command override.
 #   env             shape: the keys this container reads. Values come from the
 #                   environment secret; a declared key the secret lacks fails
-#                   the plan, so an optional key stays commented out.
+#                   the release, so an optional key stays commented out.
 #   volumes         shape: `"<host path>:<container path>"`.
 #   limits          shape: memory cap, e.g. `{ memory: 512m }`.
 #   ulimits         shape: resource ceilings, e.g. `{ nofile: { soft: 262144, hard: 262144 } }`.
@@ -172,7 +172,7 @@ services:
 
   # Declarative assets (first admin, templates). Seed runs only where the
   # environment identity activates the `seed` group; the row itself always
-  # exists, so a plan can roll it back and attribute it (ADR-096 D8).
+  # exists, so a release can roll it back and attribute it (ADR-096 D8).
   db-seed:
     owner: framework
     image: { build: backend }

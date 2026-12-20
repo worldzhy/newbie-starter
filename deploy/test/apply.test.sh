@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Behaviour tests for the instance side of the release contract (ADR-094,
-# ADR-096 D4/D6/D11).
+# Behaviour tests for the instance side of the release contract (devbie
+# ADR-098 D1/D4, ADR-096 D8).
 #
-# The contract under test: a plan is canonical JSON addressed by the sha256 of
-# its body without `planId`, so the instance can recompute the id from the file
-# it was handed; and `--apply` refuses an expired plan, a replayed plan, a plan
-# computed for another environment, a plan whose artifacts or stack facts no
-# longer match, and a plan that requires an approval the caller did not bring.
-# Rendering and planning are CI's job, so nothing here renders or plans.
+# The contract under test: a release is an immutable bundle of four members,
+# identified by the sha256 of their `{path, sha256}` list, so the instance
+# recomputes the same id from the bytes it fetched; `--apply` refuses a bundle
+# that does not hash to the requested id, one assembled for another environment,
+# and one whose approval the caller did not bring (the host's policy or the
+# bundle's, whichever is stricter). Fetching, rendering and packing are CI's job,
+# so nothing here renders or packs.
 #
 # Pure bash + jq: no docker, no AWS, no network.
 set -uo pipefail
@@ -17,9 +18,11 @@ LIB="$SCRIPT_DIR/../scripts/lib.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-INSTALL_DIR="$TMP"
+INSTALL_DIR="$TMP/install"
+mkdir -p "$INSTALL_DIR"
 ENVIRONMENT=staging
-export INSTALL_DIR ENVIRONMENT
+AWS_REGION=us-east-1
+export INSTALL_DIR ENVIRONMENT AWS_REGION
 
 failures=0
 ok() { echo "ok - $1"; }
@@ -30,149 +33,267 @@ bad() {
 
 source "$LIB"
 
-# The "still valid" fixture must stay in the future for as long as this test
-# exists: a literal near-term date turns the suite red months later for a reason
-# unrelated to the code under test.
-PLAN_BODY='{"schemaVersion":1,"environment":"staging","createdAt":"2026-12-21T00:00:00Z","expiresAt":"2099-01-01T00:00:00Z","approvalRequired":false,"artifacts":{"digest":"digest-1","files":[]},"images":[{"service":"backend","from":"repo/app@sha256:aaa","to":"repo/app@sha256:bbb"}],"services":[{"service":"backend","action":"recreate"},{"service":"db-seed","action":"run"}],"migrations":{"postgres":[],"clickhouse":[]},"env":[{"key":"APP_KEY","services":["backend"]}]}'
+COMPOSE_FIXTURE='name: demo
+services:
+  backend:
+    image: repo/app@sha256:aaa
+  postgres-migrate:
+    image: repo/app@sha256:aaa
+    restart: "no"
+'
+CADDY_FIXTURE='demo.example.com {
+	respond "ok" 200
+}
+'
+KEYS_FIXTURE='{
+  "services": {
+    "backend": ["APP_KEY"]
+  }
+}
+'
+MANIFEST_FIXTURE='{
+  "schemaVersion": 1,
+  "environment": "staging",
+  "approvalRequired": false,
+  "images": [{ "service": "backend", "image": "repo/app@sha256:aaa" }],
+  "migrations": { "postgres": [], "clickhouse": [] },
+  "env": [{ "key": "APP_KEY", "services": ["backend"] }]
+}
+'
 
-# make_plan BODY — write plans/<planId>.json the way the release ships it and
-# echo the id. The id is the hash of the body without the id field, exactly what
-# `planRelease` computes in CI.
-make_plan() {
-  local body="$1" id
-  id="$(printf '%s' "$body" | jq -S -c . | tr -d '\n' | sha256_text)"
-  mkdir -p "$TMP/plans"
-  printf '%s' "$body" | jq -S -c --arg id "$id" '. + {planId: $id}' >"$TMP/plans/${id}.json"
-  printf '%s' "$id"
+# make_bundle DIR — write the four members the way CI packs them and echo the id.
+make_bundle() {
+  local dir="$1"
+  mkdir -p "$dir"
+  printf '%s' "$COMPOSE_FIXTURE" >"$dir/compose.yml"
+  printf '%s' "$CADDY_FIXTURE" >"$dir/Caddyfile"
+  printf '%s' "$KEYS_FIXTURE" >"$dir/env.keys.json"
+  printf '%s' "$MANIFEST_FIXTURE" >"$dir/release.json"
+  release_id_of_dir "$dir"
 }
 
-PLAN_ID="$(make_plan "$PLAN_BODY")"
-PLAN_FILE="$TMP/plans/${PLAN_ID}.json"
+BUNDLE="$TMP/bundle"
+RELEASE_ID="$(make_bundle "$BUNDLE")"
 
-# 1. The instance recomputes the id from the file it was handed.
-[ "$(plan_id_of_file "$PLAN_FILE")" = "$PLAN_ID" ] && ok "a plan hashes to its own id" \
-  || bad "a plan hashes to its own id: $(plan_id_of_file "$PLAN_FILE") != $PLAN_ID"
+# 1. The instance recomputes the id from the bytes it fetched, and any member
+#    that changed afterwards no longer hashes to it.
+[ "$(release_id_of_dir "$BUNDLE")" = "$RELEASE_ID" ] && ok "a bundle hashes to its own id" \
+  || bad "a bundle hashes to its own id: $(release_id_of_dir "$BUNDLE") != $RELEASE_ID"
 
-# 2. A valid plan passes validation and reports its path.
-[ "$(validate_release_plan "$PLAN_ID")" = "$PLAN_FILE" ] && ok "a valid plan passes validation" \
-  || bad "a valid plan passes validation"
-
-# 3. A tampered body no longer matches its id.
 TAMPERED="$TMP/tampered"
-mkdir -p "$TAMPERED/plans"
-jq '.env = []' "$PLAN_FILE" >"$TAMPERED/plans/${PLAN_ID}.json"
-if (INSTALL_DIR="$TAMPERED" validate_release_plan "$PLAN_ID") >/dev/null 2>&1; then
-  bad "a plan modified after approval is refused"
+make_bundle "$TAMPERED" >/dev/null
+printf 'name: other\n' >"$TAMPERED/compose.yml"
+[ "$(release_id_of_dir "$TAMPERED")" != "$RELEASE_ID" ] && ok "a changed member changes the id" \
+  || bad "a changed member changes the id"
+
+MISSING="$TMP/missing"
+make_bundle "$MISSING" >/dev/null
+rm -f "$MISSING/release.json"
+if (release_id_of_dir "$MISSING") >/dev/null 2>&1; then
+  bad "a bundle without release.json has no id"
 else
-  ok "a plan modified after approval is refused"
+  ok "a bundle without release.json has no id"
 fi
 
-# 4. Expiry is a hard refusal.
-EXPIRED_BODY="$(printf '%s' "$PLAN_BODY" | jq -c '.expiresAt = "2020-01-02T00:00:00Z"')"
-EXPIRED_ID="$(make_plan "$EXPIRED_BODY")"
-if (validate_release_plan "$EXPIRED_ID") >/dev/null 2>&1; then
-  bad "an expired plan is refused"
+# 2. A valid bundle passes validation; the three identity refusals do not.
+(validate_release_bundle "$RELEASE_ID" "$BUNDLE") >/dev/null 2>&1 \
+  && ok "a valid bundle passes validation" || bad "a valid bundle passes validation"
+
+if (validate_release_bundle "$RELEASE_ID" "$TAMPERED") >/dev/null 2>&1; then
+  bad "a bundle that does not hash to the id is refused"
 else
-  ok "an expired plan is refused"
+  ok "a bundle that does not hash to the id is refused"
 fi
 
-# 5. A plan is single use: the event log records it once it has been applied.
-printf '{"ts":"2026-12-21T00:00:00Z","planId":"%s"}\n' "$PLAN_ID" >"$TMP/events.jsonl"
-if (validate_release_plan "$PLAN_ID") >/dev/null 2>&1; then
-  bad "a replayed plan is refused"
+if (validate_release_bundle "$(printf '0%.0s' {1..64})" "$BUNDLE") >/dev/null 2>&1; then
+  bad "a release id nobody packed is refused"
 else
-  ok "a replayed plan is refused"
-fi
-rm -f "$TMP/events.jsonl"
-
-# 6. A plan computed for another environment is refused: the same document must
-#    not be executable against a different secret and domain.
-PRODUCTION_BODY="$(printf '%s' "$PLAN_BODY" | jq -c '.environment = "production"')"
-PRODUCTION_ID="$(make_plan "$PRODUCTION_BODY")"
-if (validate_release_plan "$PRODUCTION_ID") >/dev/null 2>&1; then
-  bad "a plan for another environment is refused"
-else
-  ok "a plan for another environment is refused"
+  ok "a release id nobody packed is refused"
 fi
 
-# 7. Approval is decided by the plan, not by the instance: a plan that requires
-#    one is refused without credentials, and records who approved what.
-APPROVAL_BODY="$(printf '%s' "$PLAN_BODY" | jq -c '.approvalRequired = true')"
-APPROVAL_ID="$(make_plan "$APPROVAL_BODY")"
-APPROVAL_FILE="$TMP/plans/${APPROVAL_ID}.json"
-if (DEPLOY_APPROVED_BY= DEPLOY_APPROVAL_REF= release_plan_approval "$APPROVAL_FILE") >/dev/null 2>&1; then
-  bad "a plan that requires approval rejects a missing approval"
+OTHER_ENV="$TMP/other-env"
+make_bundle "$OTHER_ENV" >/dev/null
+jq '.environment = "production"' "$BUNDLE/release.json" >"$OTHER_ENV/release.json"
+OTHER_ENV_ID="$(release_id_of_dir "$OTHER_ENV")"
+if (validate_release_bundle "$OTHER_ENV_ID" "$OTHER_ENV") >/dev/null 2>&1; then
+  bad "a bundle assembled for another environment is refused"
 else
-  ok "a plan that requires approval rejects a missing approval"
+  ok "a bundle assembled for another environment is refused"
 fi
-approval="$(DEPLOY_APPROVED_BY="alice" DEPLOY_APPROVAL_REF="run-42" release_plan_approval "$APPROVAL_FILE")"
+
+UNKNOWN_SCHEMA="$TMP/unknown-schema"
+make_bundle "$UNKNOWN_SCHEMA" >/dev/null
+jq '.schemaVersion = 2' "$BUNDLE/release.json" >"$UNKNOWN_SCHEMA/release.json"
+UNKNOWN_SCHEMA_ID="$(release_id_of_dir "$UNKNOWN_SCHEMA")"
+if (validate_release_bundle "$UNKNOWN_SCHEMA_ID" "$UNKNOWN_SCHEMA") >/dev/null 2>&1; then
+  bad "an unknown release schemaVersion is refused"
+else
+  ok "an unknown release schemaVersion is refused"
+fi
+
+if (validate_release_bundle "not-a-release-id" "$BUNDLE") >/dev/null 2>&1; then
+  bad "a malformed release id is refused"
+else
+  ok "a malformed release id is refused"
+fi
+
+# 3. Approval is decided by the host's policy and the bundle's, the stricter
+#    winning: a bundle can demand approval, never waive the host's.
+HOST_APPROVAL_REQUIRED=false
+[ -z "$(DEPLOY_APPROVED_BY= DEPLOY_APPROVAL_REF= release_bundle_approval "$BUNDLE")" ] \
+  && ok "a release nobody requires approval for yields no approval block" \
+  || bad "a release nobody requires approval for yields no approval block"
+
+APPROVAL_BUNDLE="$TMP/approval-bundle"
+make_bundle "$APPROVAL_BUNDLE" >/dev/null
+jq '.approvalRequired = true' "$BUNDLE/release.json" >"$APPROVAL_BUNDLE/release.json"
+if (DEPLOY_APPROVED_BY= DEPLOY_APPROVAL_REF= release_bundle_approval "$APPROVAL_BUNDLE") >/dev/null 2>&1; then
+  bad "a release that requires approval rejects a missing approval"
+else
+  ok "a release that requires approval rejects a missing approval"
+fi
+
+if (HOST_APPROVAL_REQUIRED=true DEPLOY_APPROVED_BY= DEPLOY_APPROVAL_REF= release_bundle_approval "$BUNDLE") \
+  >/dev/null 2>&1; then
+  bad "the host's approval policy cannot be waived by the bundle"
+else
+  ok "the host's approval policy cannot be waived by the bundle"
+fi
+
+approval="$(DEPLOY_APPROVED_BY="alice" DEPLOY_APPROVAL_REF="run-42" release_bundle_approval "$APPROVAL_BUNDLE")"
 [ "$(printf '%s' "$approval" | jq -r '[.by, .ref, (.at | length > 0)] | @csv')" = '"alice","run-42",true' ] \
   && ok "approval records by, ref and at" || bad "approval records by, ref and at: $approval"
-[ -z "$(release_plan_approval "$TMP/plans/${PLAN_ID}.json")" ] \
-  && ok "a plan that needs no approval yields no approval block" \
-  || bad "a plan that needs no approval yields no approval block"
 
-# 8. The approved artifacts are the executed artifacts: a changed or missing
-#    rendered file is a refusal, not a deploy.
-printf 'name: demo\n' >"$TMP/compose.yml"
-COMPOSE_SHA="$(sha256_file "$TMP/compose.yml")"
-ARTIFACT_BODY="$(printf '%s' "$PLAN_BODY" \
-  | jq -c --arg sha "$COMPOSE_SHA" '.artifacts.files = [{path: "compose.yml", sha256: $sha}]')"
-ARTIFACT_ID="$(make_plan "$ARTIFACT_BODY")"
-ARTIFACT_FILE="$TMP/plans/${ARTIFACT_ID}.json"
-[ -z "$(artifact_drift "$ARTIFACT_FILE")" ] && ok "the approved artifacts match the staged files" \
-  || bad "the approved artifacts match the staged files: $(artifact_drift "$ARTIFACT_FILE")"
-printf 'name: other\n' >"$TMP/compose.yml"
-[ "$(artifact_drift "$ARTIFACT_FILE")" = " compose.yml" ] && ok "a changed artifact is drift" \
-  || bad "a changed artifact is drift: [$(artifact_drift "$ARTIFACT_FILE")]"
-rm -f "$TMP/compose.yml"
-[ "$(artifact_drift "$ARTIFACT_FILE")" = " compose.yml(missing)" ] && ok "a missing artifact is drift" \
-  || bad "a missing artifact is drift: [$(artifact_drift "$ARTIFACT_FILE")]"
-printf 'name: demo\n' >"$TMP/compose.yml"
+HOST_APPROVAL_REQUIRED=false
 
-# 9. State drift: every fact the plan claims about the past is compared with
-#    what the instance measures now (ADR-096 D6 refusal 3).
-STEADY_FACTS='{"expected":{"backend":"h-new","postgres":"h-pg"},"hashes":{"backend":"h-new","postgres":"h-pg"},"images":{"backend":"repo/app@sha256:bbb","postgres":"pg@sha256:1"}}'
-NO_MIGRATIONS='{"postgres":[],"clickhouse":[]}'
-STEADY_PLAN="$(printf '%s' "$PLAN_BODY" | jq -c '.images = [] | .services = []')"
-[ -z "$(drift_fields "$STEADY_PLAN" "$STEADY_FACTS" "$NO_MIGRATIONS")" ] \
-  && ok "an unchanged stack shows no drift" \
-  || bad "an unchanged stack shows no drift: [$(drift_fields "$STEADY_PLAN" "$STEADY_FACTS" "$NO_MIGRATIONS")]"
+# 4. The secret digest drops key order and covers values, so it can tell "the
+#    secret changed but was never applied" apart from "nothing changed".
+ENV_SECRET_JSON='{"APP_KEY":"one","OTHER":"two"}'
+DIGEST_A="$(secret_digest)"
+ENV_SECRET_JSON='{"OTHER":"two","APP_KEY":"one"}'
+[ "$(secret_digest)" = "$DIGEST_A" ] && ok "the secret digest ignores key order" \
+  || bad "the secret digest ignores key order"
+ENV_SECRET_JSON='{"OTHER":"two","APP_KEY":"changed"}'
+[ "$(secret_digest)" != "$DIGEST_A" ] && ok "the secret digest covers values" \
+  || bad "the secret digest covers values"
+ENV_SECRET_JSON='{"APP_KEY":"one","OTHER":"two","RELEASE_BUCKET":"bucket"}'
+[ "$(secret_keys_json)" = '["APP_KEY","OTHER","RELEASE_BUCKET"]' ] && ok "the secret key set is sorted" \
+  || bad "the secret key set is sorted: $(secret_keys_json)"
 
-OLD_FACTS='{"expected":{"backend":"h-new","postgres":"h-pg"},"hashes":{"backend":"h-old","postgres":"h-pg"},"images":{"backend":"repo/app@sha256:aaa","postgres":"pg@sha256:1"}}'
-[ "$(drift_fields "$PLAN_BODY" "$OLD_FACTS" "$NO_MIGRATIONS")" = "" ] \
-  && ok "a plan whose past state still holds shows no drift" \
-  || bad "a plan whose past state still holds shows no drift: [$(drift_fields "$PLAN_BODY" "$OLD_FACTS" "$NO_MIGRATIONS")]"
+# 5. A key the release declares but the secret lacks fails before convergence:
+#    compose would otherwise interpolate it as an empty string.
+(verify_env_keys_complete "$BUNDLE") >/dev/null 2>&1 \
+  && ok "a complete secret passes the env key check" || bad "a complete secret passes the env key check"
+ENV_SECRET_JSON='{"OTHER":"two"}'
+if (verify_env_keys_complete "$BUNDLE") >/dev/null 2>&1; then
+  bad "a secret missing a declared key is refused"
+else
+  ok "a secret missing a declared key is refused"
+fi
+ENV_SECRET_JSON='{"APP_KEY":"one","RELEASE_BUCKET":"bucket"}'
 
-MOVED_FACTS='{"expected":{"backend":"h-new","postgres":"h-pg"},"hashes":{"backend":"h-old","postgres":"h-pg"},"images":{"backend":"repo/app@sha256:bbb","postgres":"pg@sha256:1"}}'
-[ "$(drift_fields "$PLAN_BODY" "$MOVED_FACTS" "$NO_MIGRATIONS")" = "images" ] \
-  && ok "a row already running the planned image is image drift" \
-  || bad "a row already running the planned image is image drift: [$(drift_fields "$PLAN_BODY" "$MOVED_FACTS" "$NO_MIGRATIONS")]"
+# 6. Fetching is `apply`'s first step and fails before the host changes.
+mkdir -p "$TMP/bin" "$TMP/fake-bucket/releases/${RELEASE_ID}"
+cp "$BUNDLE"/* "$TMP/fake-bucket/releases/${RELEASE_ID}/"
+cat >"$TMP/bin/aws" <<'STUB'
+#!/usr/bin/env bash
+# Stand-in for `aws s3 cp`: copy "$FAKE_BUCKET_ROOT/<key>" to the last argument.
+uri=""
+for arg in "$@"; do
+  case "$arg" in s3://*) uri="$arg" ;; esac
+done
+dest="${*: -1}"
+key="${uri#s3://}"
+cp "$FAKE_BUCKET_ROOT/${key#*/}" "$dest" 2>/dev/null || exit 254
+STUB
+chmod +x "$TMP/bin/aws"
 
-# A row the plan called `create` must still have no container; one it called
-# `recreate` must still be the old definition.
-CREATE_PLAN="$(printf '%s' "$PLAN_BODY" | jq -c '.images = [] | .services = [{"service": "backend", "action": "create"}]')"
-[ "$(drift_fields "$CREATE_PLAN" "$STEADY_FACTS" "$NO_MIGRATIONS")" = "services" ] \
-  && ok "a created row that already exists is drift" \
-  || bad "a created row that already exists is drift: [$(drift_fields "$CREATE_PLAN" "$STEADY_FACTS" "$NO_MIGRATIONS")]"
+FETCHED="$TMP/fetched"
+mkdir -p "$FETCHED"
+(export FAKE_BUCKET_ROOT="$TMP/fake-bucket"; PATH="$TMP/bin:$PATH" fetch_release_bundle "$RELEASE_ID" "$FETCHED") \
+  >/dev/null 2>&1 \
+  && ok "the bundle is fetched from the release bucket" || bad "the bundle is fetched from the release bucket"
+[ "$(release_id_of_dir "$FETCHED")" = "$RELEASE_ID" ] \
+  && ok "the fetched bytes hash to the requested id" || bad "the fetched bytes hash to the requested id"
 
-RECREATE_PLAN="$(printf '%s' "$PLAN_BODY" | jq -c '.images = [] | .services = [{"service": "backend", "action": "recreate"}]')"
-[ "$(drift_fields "$RECREATE_PLAN" "$STEADY_FACTS" "$NO_MIGRATIONS")" = "services" ] \
-  && ok "a recreated row that already carries the new definition is drift" \
-  || bad "a recreated row that already carries the new definition is drift"
+rm -f "$TMP/fake-bucket/releases/${RELEASE_ID}/env.keys.json"
+if (export FAKE_BUCKET_ROOT="$TMP/fake-bucket"; PATH="$TMP/bin:$PATH" fetch_release_bundle "$RELEASE_ID" "$TMP/fetched") \
+  >/dev/null 2>&1; then
+  bad "a bundle with a missing member is not fetched"
+else
+  ok "a bundle with a missing member is not fetched"
+fi
+if (ENV_SECRET_JSON='{"APP_KEY":"one"}' fetch_release_bundle "$RELEASE_ID" "$TMP/fetched") >/dev/null 2>&1; then
+  bad "a secret without RELEASE_BUCKET cannot fetch"
+else
+  ok "a secret without RELEASE_BUCKET cannot fetch"
+fi
+cp "$BUNDLE/env.keys.json" "$TMP/fake-bucket/releases/${RELEASE_ID}/env.keys.json"
 
-ORPHAN_FACTS='{"expected":{"postgres":"h-pg"},"hashes":{"postgres":"h-pg","ghost":"h-ghost"},"images":{"postgres":"pg@sha256:1","ghost":"x@sha256:1"}}'
-REMNANT_PLAN="$(printf '%s' "$PLAN_BODY" | jq -c '.images = [] | .services = []')"
-[ "$(drift_fields "$REMNANT_PLAN" "$ORPHAN_FACTS" "$NO_MIGRATIONS")" = "services" ] \
-  && ok "a container the model does not declare is drift" \
-  || bad "a container the model does not declare is drift: [$(drift_fields "$REMNANT_PLAN" "$ORPHAN_FACTS" "$NO_MIGRATIONS")]"
+# 7. The applied bundle replaces the install root's artifacts in one go.
+printf 'old\n' >"$INSTALL_DIR/compose.yml"
+land_release_bundle "$BUNDLE" >/dev/null 2>&1 || bad "the bundle is landed"
+cmp -s "$INSTALL_DIR/compose.yml" "$BUNDLE/compose.yml" \
+  && ok "landing replaces the install root's compose.yml" || bad "landing replaces the install root's compose.yml"
+landed=0
+for member in "${RELEASE_MEMBERS[@]}"; do
+  [ -f "$INSTALL_DIR/$member" ] && landed=$((landed + 1))
+done
+[ "$landed" -eq 4 ] && ok "landing writes all four bundle members" || bad "landing writes all four bundle members: $landed"
 
-# Pending migrations are part of the plan: applying a database that moved on
-# would run a set nobody approved.
-PENDING='{"postgres":["20261221000000_add"],"clickhouse":[]}'
-[ "$(drift_fields "$STEADY_PLAN" "$STEADY_FACTS" "$PENDING")" = "migrations" ] \
-  && ok "a changed migration set is drift" \
-  || bad "a changed migration set is drift: [$(drift_fields "$STEADY_PLAN" "$STEADY_FACTS" "$PENDING")]"
+# 8. A replay of the deployed release is not a rollback; a superseded id is, and
+#    it is recorded rather than refused (ADR-098 D4, R114-08).
+rm -f "$INSTALL_DIR/deployed.json" "$INSTALL_DIR/events.jsonl"
+[ "$(release_apply_kind "$RELEASE_ID")" = "apply" ] && ok "the first release is an apply" \
+  || bad "the first release is an apply: $(release_apply_kind "$RELEASE_ID")"
+
+printf '{"releaseId":"%s"}\n' "$RELEASE_ID" >"$INSTALL_DIR/deployed.json"
+[ "$(release_apply_kind "$RELEASE_ID")" = "replay" ] && ok "the deployed release is a replay" \
+  || bad "the deployed release is a replay: $(release_apply_kind "$RELEASE_ID")"
+
+SUPERSEDED='1111111111111111111111111111111111111111111111111111111111111111'
+TAIL='2222222222222222222222222222222222222222222222222222222222222222'
+printf '{"releaseId":"%s"}\n' "$TAIL" >"$INSTALL_DIR/deployed.json"
+printf '{"releaseId":"%s","kind":"apply"}\n' "$SUPERSEDED" >"$INSTALL_DIR/events.jsonl"
+[ "$(release_apply_kind "$SUPERSEDED")" = "rollback" ] && ok "a superseded id that ran before is a rollback" \
+  || bad "a superseded id that ran before is a rollback: $(release_apply_kind "$SUPERSEDED")"
+
+NEVER_RAN='3333333333333333333333333333333333333333333333333333333333333333'
+[ "$(release_apply_kind "$NEVER_RAN")" = "apply" ] && ok "an id that never ran is a new release" \
+  || bad "an id that never ran is a new release: $(release_apply_kind "$NEVER_RAN")"
+
+# 9. `deployed.json` records facts: the container id per row, the secret digest at
+#    the top, and no artifacts block (the release id carries the identity).
+cat >"$TMP/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+case "${1:-}" in
+  inspect) echo "${STUB_IMAGE:-repo/app@sha256:aaa}" ;;
+esac
+exit 0
+STUB
+cat >"$TMP/bin/compose" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"ps -a --services"*) printf '%s\n' backend ;;
+  *"ps -aq"*) echo "cid-backend" ;;
+esac
+exit 0
+STUB
+chmod +x "$TMP/bin/docker" "$TMP/bin/compose"
+ENV_SECRET_JSON='{"APP_KEY":"one","RELEASE_BUCKET":"bucket"}'
+(
+  export PATH="$TMP/bin:$PATH"
+  COMPOSE="$TMP/bin/compose"
+  write_deployed_state "$RELEASE_ID"
+) >/dev/null 2>&1 || bad "the deployed state is written"
+[ "$(jq -r '.releaseId' "$INSTALL_DIR/deployed.json")" = "$RELEASE_ID" ] \
+  && ok "deployed.json records the release id" || bad "deployed.json records the release id"
+[ "$(jq -r '.services.backend.container' "$INSTALL_DIR/deployed.json")" = "cid-backend" ] \
+  && ok "deployed.json records the container id per row" || bad "deployed.json records the container id per row"
+[ "$(jq -r 'has("artifacts")' "$INSTALL_DIR/deployed.json")" = "false" ] \
+  && ok "deployed.json carries no artifacts block" || bad "deployed.json carries no artifacts block"
+[ "$(jq -r '.secretDigest' "$INSTALL_DIR/deployed.json")" = "$(secret_digest)" ] \
+  && ok "deployed.json records the secret digest" || bad "deployed.json records the secret digest"
 
 # 10. The env render stays one transform: KEY=VALUE lines, newlines escaped,
 #     the file private, the umask restored, a refused render harmless.

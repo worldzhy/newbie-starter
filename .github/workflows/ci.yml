@@ -62,10 +62,10 @@ jobs:
       - name: Test
         run: npm test
 
-      # ADR-080/ADR-096: the deploy scripts are the release path, and a
+      # ADR-080/ADR-098: the deploy scripts are the release path, and a
       # regression there silently deploys the wrong thing. The suite covers the
-      # four refusals of `--apply`, the artifact and state-drift checks, and the
-      # failure report.
+      # bundle digest, the three identity refusals of `--apply`, the replay /
+      # rollback record, and the failure report.
       - name: Deploy script behaviour tests
         run: npm run test:deploy
 

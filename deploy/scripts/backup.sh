@@ -27,7 +27,7 @@ INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The environment identity holds the two values the metric and the S3 layout
 # need (ADR-096 D4). The compose model is the rendered release artifact, and
 # `.env` is the secret's rendered cache, so compose interpolates exactly what
-# the last applied plan ran.
+# the applied release runs.
 ENV_CONFIG="$INSTALL_DIR/env.config.json"
 require_config "$ENV_CONFIG" "$ENV_CONFIG_SCHEMA" region appName environment
 APP_NAME="$(json_val "$ENV_CONFIG" appName)"
