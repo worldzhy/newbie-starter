@@ -54,6 +54,8 @@ Business code — `src/application/`, `src/modules/`, your Prisma models outside
 
 ### Render in CI, execute one approved plan (ADR-096 D5/D11, ADR-097)
 
+> **Superseded contract (devbie ADR-098, adopted 2026-12-21).** A release is no longer identified by a plan: it is a `releaseId` over an immutable bundle, and the instance exposes `--observe` / `--apply <releaseId>`. Everything below that mentions `plans/`, `planId` and `.sha` describes the shipped 1.x implementation until this template migrates; do not build new hosts on that surface.
+
 The instance never renders and never computes a difference; it holds three facts and two verbs:
 
 - `newbie deploy-stack render --env <staging|production> --release <release.json>` renders the artifacts in CI from `stack.yml`, the environment identity and the release's pinned image digests: `compose.yml`, `Caddyfile`, `env.keys.json`. They ship with the release package.
