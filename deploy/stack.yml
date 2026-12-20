@@ -26,6 +26,10 @@
 #                   the plan, so an optional key stays commented out.
 #   volumes         shape: `"<host path>:<container path>"`.
 #   limits          shape: memory cap, e.g. `{ memory: 512m }`.
+#   ulimits         shape: resource ceilings, e.g. `{ nofile: { soft: 262144, hard: 262144 } }`.
+#   read_only       shape: read-only container filesystem (pair it with `tmpfs`).
+#   tmpfs           shape: writable in-memory paths a read-only row still needs.
+#   stopGrace       shape: time between SIGTERM and SIGKILL, e.g. `30s`.
 #   healthcheck     shape: compose probe. Required on long-running rows and
 #                   forbidden on one-shot rows.
 #   activationGroup shape: at most one. The row runs only when the environment
