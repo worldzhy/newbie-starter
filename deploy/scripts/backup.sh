@@ -14,26 +14,29 @@
 # CloudFormation stack alarms on. Output is appended to
 # /var/log/<app>-backup.log by cron.
 #
-# Engine discovery (ADR-008 D5): every datastore service in the merged
-# compose model carries a `newbie.backup-engine` label (declared on each service
-# in the host-owned compose.datastores.yml). This script holds no engine list —
-# adding an engine is one label plus one backup_<engine>() function below, with
-# zero changes to the discovery or dispatch logic.
+# Engine discovery (ADR-008 D5): every datastore row declares `backupEngine`, so
+# the rendered compose model carries a `newbie.backup-engine` label on that
+# service (ADR-096 D1). This script holds no engine list — adding an engine is
+# one column value plus one backup_<engine>() function below, with zero changes
+# to the discovery or dispatch logic.
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Image references come from deploy.config.json and are exported for compose
-# interpolation; nothing is written to a file (ADR-093 amendment A).
-export_deploy_env "$INSTALL_DIR/deploy.config.json"
+# The environment identity holds the two values the metric and the S3 layout
+# need (ADR-096 D4). The compose model is the rendered release artifact, and
+# `.env` is the secret's rendered cache, so compose interpolates exactly what
+# the applied release runs.
+ENV_CONFIG="$INSTALL_DIR/env.config.json"
+require_config "$ENV_CONFIG" "$ENV_CONFIG_SCHEMA" region appName environment
+APP_NAME="$(json_val "$ENV_CONFIG" appName)"
+export APP_NAME
+REGION="$(resolve_region "$ENV_CONFIG")"
+# Environment dimension for the BackupFailure metric: a staging failure never
+# trips the production alarm.
+ENV_NAME="$(json_val "$ENV_CONFIG" environment)"
 init_compose
-REGION="$(resolve_region "$INSTALL_DIR/deploy.config.json")"
-# Environment suffix for the BackupFailure metric dimension. Derived from the
-# env secret id (<app>/<env>/env) so a staging failure never trips the
-# production alarm; falls back to prod when the secret id is absent.
-ENV_NAME="$(jq -r '.secretId // ""' "${INSTALL_DIR}/env.config.json" 2>/dev/null | awk -F/ '{print $2}' || true)"
-ENV_NAME="${ENV_NAME:-prod}"
 cd "$INSTALL_DIR"
 
 env_value() {
@@ -41,8 +44,8 @@ env_value() {
 }
 
 BUCKET="$(env_value BACKUP_BUCKET)"
-# APP_NAME / AWS_REGION come from export_deploy_env (deploy.config.json) — the
-# deployment keys are never written into .env (ADR-093 amendment A).
+# APP_NAME / AWS_REGION / ENV_NAME come from the environment identity above;
+# none of them is written into `.env`.
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # Ephemeral per-run temp dir; never persists past the script exit. Plaintext

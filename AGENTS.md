@@ -13,9 +13,9 @@ This repository is a [newbie](https://github.com/worldzhy/devbie) application (N
 
 ## Don't
 
-- Never hand-edit `src/modules/`; it is rendered by `newbie modules apply`. `deploy/compose.datastores.yml` is host-owned: scaffolded once, then edited by the host only.
+- Never hand-edit `src/modules/`; it is rendered by `newbie modules apply`. `deploy/stack.yml` is the host-owned declaration of what runs: `newbie create` ships it once, then the host edits it (framework rows arrive as PR patches).
 - Never edit inside `@@newbie-framework-start/end` blocks (`prisma/schema.prisma`, `.env.example`, `.gitignore`, this file).
-- Never edit framework-synced files: `src/main.ts`, `tsconfig.json`, `tsconfig.build.json`, `nest-cli.json`, `prisma.config.ts`, `deploy/compose.framework.yml`, `deploy/Caddyfile.tmpl`, `deploy/scripts/*.sh`. Propose skeleton changes in the [newbie-starter](https://github.com/worldzhy/newbie-starter) template instead.
+- Never edit framework-synced files: `src/main.ts`, `tsconfig.json`, `tsconfig.build.json`, `nest-cli.json`, `prisma.config.ts`, `deploy/stack.schema.json`, `deploy/scripts/*.sh`. Propose skeleton changes in the [newbie-starter](https://github.com/worldzhy/newbie-starter) template instead.
 
 <!-- @@newbie-framework-end -->
 

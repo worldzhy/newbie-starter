@@ -1,24 +1,39 @@
 #!/usr/bin/env bash
-# Shared helpers for the deploy scripts. Sourced, never executed.
+# Shared helpers for the instance-side deploy scripts. Sourced, never executed.
 #
-# Host config contract (ADR-006 C1): two host-owned JSON files live at the
-# install root, created once by the operator and never overwritten by
-# template sync. Framework scripts read them and fail fast on anything missing:
+# The instance holds facts, not logic (devbie ADR-096 D4, ADR-098 D3): it
+# exports its actual state and applies one approved release. Rendering, packing
+# and identifying a release happen in CI, so no renderer, declaration or
+# difference logic lives here (ADR-097 D3, ADR-098 D1).
 #
-#   deploy.config.json  {"region", "backendImageTag", "webScannerImageTag", "penetrationRunnerImageTag", "frontendImageTag", "ecrRepositoryPrefix", "appName"}
-#   env.config.json     {"region", "secretId", "siteDomain", "acmeEmail", "approvalRequired"}
+#   env.config.json  environment identity, written once by the operator:
+#                    {"region", "secretId", "appName", "environment", "approvalRequired"}
+#   compose.yml      the applied release bundle: the four members CI archives
+#   Caddyfile        under releases/<releaseId>/ in the release bucket.
+#   env.keys.json    `--apply` fetches them, verifies the digest, and only then
+#   release.json     replaces the copies at the install root (ADR-098 D5).
+#   deployed.json    what runs now: per row the container, the image, when it
+#                    went live and which release put it there; plus environment,
+#                    releaseId, deployedAt, secretDigest — written by `--apply`
+#   events.jsonl     append-only history — written only by `--apply`
 #
-# The four image keys hold complete image references (`<repo>@sha256:<digest>`
-# once a real release has run, a tag on a freshly seeded host; ADR-092 D3).
-# deploy.sh is their only writer (ADR-080 write wing): it records the release it
-# just converged to, so the host keeps a record of what is deployed. A host that
-# declares no service for a key leaves it unset.
+# The environment secret supplies the runtime keys and `RELEASE_BUCKET`, the
+# bucket the pipeline archives `releases/<releaseId>/` under (ADR-098 D1).
 #
 # Schema examples use placeholders on purpose: no host literals may appear
 # in framework files.
 
-DEPLOY_CONFIG_SCHEMA='{"region": "<aws-region>", "backendImageTag": "<registry>/<app>-backend@sha256:<digest>", "webScannerImageTag": "<registry>/<app>-web-scanner@sha256:<digest>", "penetrationRunnerImageTag": "<registry>/<app>-penetration-runner@sha256:<digest>", "frontendImageTag": "<registry>/<app>-frontend@sha256:<digest>", "ecrRepositoryPrefix": "<account>.dkr.ecr.<region>.amazonaws.com", "appName": "<app name, e.g. myapp>"}'
-ENV_CONFIG_SCHEMA='{"region": "<aws-region>", "secretId": "<stack>/<env>/env", "siteDomain": "<public domain>", "acmeEmail": "<letsencrypt contact>", "approvalRequired": true}'
+ENV_CONFIG_SCHEMA='{"region": "<aws-region>", "secretId": "<stack>/<env>/env", "appName": "<app name, e.g. myapp>", "environment": "<staging|production>", "approvalRequired": "<true|false>"}'
+
+# `release.json` carries schemaVersion 1 (devbie ADR-098 D1, @devbie/deploy-stack).
+RELEASE_SCHEMA_VERSION=1
+
+# The four bundle members in the byte order `releaseId` hashes them (ADR-098 D1).
+RELEASE_MEMBERS=(Caddyfile compose.yml env.keys.json release.json)
+RELEASES_PREFIX="releases"
+
+DEPLOYED_FILE="deployed.json"
+EVENTS_FILE="events.jsonl"
 
 # die MESSAGE — fail fast with one line of context. Before install_failure_trap
 # runs (the host config checks) that line is all there is; afterwards it also
@@ -54,215 +69,178 @@ Expected schema: $schema"
 # json_val FILE KEY — echo the (already validated) key's value.
 json_val() { jq -r --arg k "$2" '.[$k] // ""' "$1"; }
 
-# is_digest_ref REF — true when REF pins its repository by digest
-# (<repo>@sha256:<64 hex>), the only shape a release may inject (ADR-092 D3).
-is_digest_ref() { printf '%s' "$1" | grep -Eq '@sha256:[0-9a-f]{64}$'; }
+# --- Clock and hashing -------------------------------------------------------
 
-# resolve_image_tags CONFIG — export the four complete image references compose
-# interpolates (BACKEND_IMAGE, WEB_SCANNER_IMAGE, PENETRATION_RUNNER_IMAGE,
-# FRONTEND_IMAGE). Each service resolves only through its own key: there is no
-# shared reference and no fallback to another service's value, so a missing key
-# fails here instead of deploying a plausible-looking but wrong image. An
-# injected <SERVICE>_IMAGE_TAG wins over the config value (ADR-080 C1) and must
-# be a digest reference: a mutable tag on the release path is exactly what
-# ADR-092 D3 closes. A config value that is still a tag is legitimate only
-# between first boot and the first real release, so it warns instead of failing.
-# The prefix, app name and tag are no longer assembled here (ADR-008 amendment):
-# a tag and a digest are the same thing to compose — one opaque reference.
-resolve_image_tags() {
-  local config="$1" i config_key env_key value
-  local -a config_keys=(backendImageTag webScannerImageTag penetrationRunnerImageTag frontendImageTag)
-  local -a env_keys=(BACKEND_IMAGE_TAG WEB_SCANNER_IMAGE_TAG PENETRATION_RUNNER_IMAGE_TAG FRONTEND_IMAGE_TAG)
-  # backend and frontend carry framework services; the sidecar keys are only
-  # required from hosts whose compose model declares those services.
-  local -a required=(1 0 0 1)
-  local -a values=()
-  for i in 0 1 2 3; do
-    config_key="${config_keys[$i]}"
-    env_key="${env_keys[$i]}"
-    value="${!env_key:-}"
-    if [ -n "$value" ]; then
-      is_digest_ref "$value" || die "$env_key must be a digest reference (<repo>@sha256:<64 hex>), got: $value"
-    else
-      value="$(json_val "$config" "$config_key")"
-      if [ -n "$value" ] && ! is_digest_ref "$value"; then
-        echo "WARNING: $config_key in $config is not a digest reference ($value); converging to it until a release writes one" >&2
-      fi
-    fi
-    if [ -z "$value" ] && [ "${required[$i]}" = 1 ]; then
-      die "$config_key is empty in $config and no $env_key was injected"
-    fi
-    values+=("$value")
-  done
-  BACKEND_IMAGE="${values[0]}"
-  WEB_SCANNER_IMAGE="${values[1]}"
-  PENETRATION_RUNNER_IMAGE="${values[2]}"
-  FRONTEND_IMAGE="${values[3]}"
-  export BACKEND_IMAGE WEB_SCANNER_IMAGE PENETRATION_RUNNER_IMAGE FRONTEND_IMAGE
-}
+utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-# pending_image_writes — echo "key<TAB>reference" for every service whose
-# override arrived on this run. That set is the whole write scope (ADR-080 write
-# wing): the side that released records what it released, and a manual run that
-# injected nothing records nothing.
-pending_image_writes() {
-  if [ -n "${BACKEND_IMAGE_TAG:-}" ]; then printf 'backendImageTag\t%s\n' "$BACKEND_IMAGE"; fi
-  if [ -n "${WEB_SCANNER_IMAGE_TAG:-}" ]; then printf 'webScannerImageTag\t%s\n' "$WEB_SCANNER_IMAGE"; fi
-  if [ -n "${PENETRATION_RUNNER_IMAGE_TAG:-}" ]; then
-    printf 'penetrationRunnerImageTag\t%s\n' "$PENETRATION_RUNNER_IMAGE"
+# sha256_text — hash stdin as hex; the platform has sha256sum or shasum.
+sha256_text() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  else
+    shasum -a 256 | cut -d' ' -f1
   fi
-  if [ -n "${FRONTEND_IMAGE_TAG:-}" ]; then printf 'frontendImageTag\t%s\n' "$FRONTEND_IMAGE"; fi
 }
 
-# config_mode FILE — permission bits to restore after an atomic rewrite.
-config_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || echo 600; }
+# sha256_file PATH — hash one file's bytes as hex.
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
 
-# write_image_tags CONFIG KEY REFERENCE... — record this release's references in
-# the host config (ADR-080 write wing, ADR-092 D3). Every listed key is set;
-# every other key keeps its exact value. The replacement is atomic (temporary
-# file in the same directory + mv), so a failed write never leaves a half-written
-# config behind. Old and new values are printed for the deploy log.
-write_image_tags() {
-  local config="$1"; shift
-  local key value old mode tmp filter="."
-  [ "$#" -gt 0 ] || return 0
-  local -a jq_args=()
-  while [ "$#" -gt 0 ]; do
-    key="$1" value="$2"; shift 2
-    old="$(json_val "$config" "$key")"
-    if [ "$old" = "$value" ]; then
-      echo "image reference unchanged: $key"
-    else
-      echo "image reference written: $key: ${old:-<unset>} -> $value"
+# resolve_region CONFIG_FILE — echo the AWS region. Precedence: the config
+# file's "region" key (if present and non-empty), then the EC2 instance
+# metadata service, then a hard error.
+resolve_region() {
+  local file="$1" region="" token
+  if [ -f "$file" ]; then
+    region="$(jq -r '.region // ""' "$file" 2>/dev/null || true)"
+  fi
+  if [ -z "$region" ]; then
+    token="$(curl -sf --max-time 60 -X PUT http://169.254.169.254/latest/api/token \
+      -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)"
+    if [ -n "$token" ]; then
+      region="$(curl -sf --max-time 60 -H "X-aws-ec2-metadata-token: $token" \
+        http://169.254.169.254/latest/meta-data/placement/region || true)"
     fi
-    jq_args+=(--arg "v_$key" "$value")
-    filter="$filter | .[\"$key\"] = \$v_$key"
-  done
-  mode="$(config_mode "$config")"
-  tmp="$(mktemp "${config}.XXXXXX")" || die "cannot create a temporary file beside $config"
-  if ! jq "${jq_args[@]}" "$filter" "$config" >"$tmp"; then
+  fi
+  [ -n "$region" ] || die "region unresolved: set \"region\" in $file (IMDS unavailable)"
+  echo "$region"
+}
+
+# --- The environment secret --------------------------------------------------
+#
+# The secret is the environment's key-value surface; the rendered env file is
+# only compose interpolation input, because the bundled compose model inlines
+# each service's `environment` from the keys its row declares (ADR-096 D7).
+
+# load_env_secret — fetch the environment secret once per run into
+# ENV_SECRET_JSON. It must be called in this shell, never inside `$(…)`: a
+# failed read has to abort the run here, because a command substitution would
+# hand the empty string to the renderer (R113-01).
+load_env_secret() {
+  [ -z "${ENV_SECRET_FETCHED:-}" ] || return 0
+  local secret_id
+  secret_id="$(json_val "$ENV_CONFIG" secretId)"
+  ENV_SECRET_JSON="$(aws --region "$AWS_REGION" secretsmanager get-secret-value \
+    --secret-id "$secret_id" --query SecretString --output text)" \
+    || die "could not read secret $secret_id"
+  [ -n "$ENV_SECRET_JSON" ] || die "secret $secret_id is empty"
+  ENV_SECRET_FETCHED=1
+}
+
+# secret_value KEY — echo one secret value (empty when the key is absent).
+secret_value() { printf '%s' "$ENV_SECRET_JSON" | jq -r --arg k "$1" '.[$k] // ""'; }
+
+# secret_keys_json — the secret's key set, sorted. Key names are not secrets;
+# the values never leave this host.
+secret_keys_json() { printf '%s' "$ENV_SECRET_JSON" | jq -c 'keys | sort'; }
+
+# secret_digest — sha256 of the secret's canonical JSON, values included and
+# the order dropped (ADR-098 D7). Compared with `deployed.json` to tell "the
+# secret changed but was never applied" apart from "nothing changed".
+secret_digest() { printf '%s' "$ENV_SECRET_JSON" | jq -S -c . | tr -d '\n' | sha256_text; }
+
+# render_env_file SECRET_JSON DEST — write the secret as KEY=VALUE lines for
+# compose interpolation. jq -R escapes newlines as \n; the shell never re-parses
+# these lines, they are written raw and compose reads them line by line with
+# "export KEY=VALUE" semantics. The mode is 600 because the file holds the
+# secret's values; the caller's umask is restored before returning. The file is
+# replaced atomically: an empty secret or a failed transform must leave the
+# previous file in place (R113-01).
+render_env_file() {
+  local secret="$1" dest="$2" old_umask tmp
+  [ -n "$secret" ] || die "refusing to render $dest: the secret body is empty"
+  old_umask="$(umask)"
+  umask 077
+  tmp="$(mktemp "${dest}.XXXXXX")" || {
+    umask "$old_umask"
+    die "cannot create a temporary file next to $dest"
+  }
+  if ! printf '%s' "$secret" \
+    | jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' >"$tmp"; then
     rm -f "$tmp"
-    die "failed to rewrite $config; it was left untouched"
+    umask "$old_umask"
+    die "could not render $dest from the secret"
   fi
-  chmod "$mode" "$tmp"
-  mv "$tmp" "$config"
+  if ! mv -f "$tmp" "$dest"; then
+    rm -f "$tmp"
+    umask "$old_umask"
+    die "could not replace $dest"
+  fi
+  umask "$old_umask"
+  chmod 600 "$dest"
 }
 
-# compose.application.yml zone markers (ADR-032): the block between them is
-# repository-managed orchestration, refreshed from the image on every deploy;
-# everything outside is instance-private and only seeded once. Markers live
-# inside the `services:` mapping, so matching tolerates leading indentation.
-APP_BLOCK_START='# @@newbie-framework-start'
-APP_BLOCK_END='# @@newbie-framework-end'
+# --- The compose model -------------------------------------------------------
+#
+# The applied bundle carries one compose file (ADR-096 D1). It carries `name:`,
+# so the project name is a fact of the release, not of the host config.
+# Interpolation reads an env file the caller rendered from the secret;
+# `--env-file` replaces the implicit `.env`, so a read-only run can interpolate
+# through a temporary file and leave the install root untouched.
 
-marker_re() { printf '^[[:space:]]*%s[[:space:]]*$' "$1"; }
-
-has_marker() { grep -qE "$(marker_re "$1")" "$2"; }
-
-# install_compose_application IMAGE_COPY HOST_COPY — converge the host's
-# compose.application.yml with the image's copy per ADR-032:
-#   - host file absent          → seed the whole file (first install);
-#   - image copy lacks markers  → die (framework defect; fail closed so a
-#                                 silent no-op cannot reintroduce drift);
-#   - host copy lacks markers   → pre-ADR-032 install: back up to
-#                                 .pre-framework-block and replace wholesale
-#                                 (operator edits merge back by hand);
-#   - host copy has one marker  → die (ambiguous state, never guessed at);
-#   - both carry markers        → splice the image's framework block into the
-#                                 host file, leaving instance-private content
-#                                 outside the markers untouched.
-install_compose_application() {
-  local image_file="$1" host_file="$2"
-  if [ ! -f "$host_file" ]; then
-    cp "$image_file" "$host_file"
-    return
-  fi
-  if ! has_marker "$APP_BLOCK_START" "$image_file" || ! has_marker "$APP_BLOCK_END" "$image_file"; then
-    die "image compose.application.yml is missing the @@newbie-framework markers"
-  fi
-  local host_missing_start=0 host_missing_end=0
-  has_marker "$APP_BLOCK_START" "$host_file" || host_missing_start=1
-  has_marker "$APP_BLOCK_END" "$host_file" || host_missing_end=1
-  if [ "$host_missing_start" -eq 1 ] && [ "$host_missing_end" -eq 1 ]; then
-    cp "$host_file" "${host_file}.pre-framework-block"
-    cp "$image_file" "$host_file"
-    return
-  fi
-  if [ "$host_missing_start" -ne "$host_missing_end" ]; then
-    die "host compose.application.yml carries only one @@newbie-framework marker; merge ${host_file} by hand"
-  fi
-  local block_file tmp_file
-  block_file="$(mktemp)"
-  tmp_file="$(mktemp)"
-  sed -n "/$(marker_re "$APP_BLOCK_START")/,/$(marker_re "$APP_BLOCK_END")/p" "$image_file" >"$block_file"
-  [ -s "$block_file" ] || die "image compose.application.yml has a malformed @@newbie-framework block"
-  awk -v block="$block_file" \
-    -v "start_re=$(marker_re "$APP_BLOCK_START")" \
-    -v "end_re=$(marker_re "$APP_BLOCK_END")" '
-    $0 ~ start_re {
-      while ((getline line < block) > 0) print line
-      close(block)
-      inblock = 1
-      next
-    }
-    inblock && $0 ~ end_re { inblock = 0; next }
-    inblock { next }
-    { print }
-  ' "$host_file" >"$tmp_file"
-  # cat-preserves the inode out of habit (bind-mount single files read by
-  # inode); compose files are host-CLI inputs, so this is belt and braces.
-  cat "$tmp_file" >"$host_file"
-  rm -f "$tmp_file" "$block_file"
+# init_compose [ENV_FILE] — build the compose command every script shares.
+init_compose() {
+  local env_file="${1:-${INSTALL_DIR}/.env}"
+  COMPOSE="docker compose --project-directory ${INSTALL_DIR} -f ${INSTALL_DIR}/compose.yml --env-file ${env_file}"
 }
 
-# extract_deploy_assets BACKEND_IMAGE INSTALL_DIR — copy the deploy/ payload
-# (compose layers, Caddy template, scripts) out of the backend image into the
-# install root. The image is the single source of truth; the host never
-# clones the repository. Framework files are refreshed on every call;
-# compose.application.yml converges per the two-zone contract (ADR-032). cp
-# goes through a temp dir so a failed extraction never leaves partial files.
-extract_deploy_assets() {
-  local image="$1" install_dir="$2" cid
-  cid="$(docker create "$image" true)"
-  trap "docker rm -f '$cid' >/dev/null 2>&1 || true" EXIT
-  rm -rf "${install_dir}/.deploy-new"
-  mkdir -p "${install_dir}/.deploy-new"
-  docker cp "${cid}:/deploy/." "${install_dir}/.deploy-new/"
-  cp "${install_dir}/.deploy-new/compose.framework.yml" "${install_dir}/compose.framework.yml"
-  # compose.datastores.yml belongs to the host (ADR-093): the image carries no
-  # copy, and an existing file is never overwritten. compose.modules.yml retired
-  # with the same ADR, so it is no longer extracted either.
-  install_compose_application "${install_dir}/.deploy-new/compose.application.yml" \
-    "${install_dir}/compose.application.yml"
-  cp "${install_dir}/.deploy-new/Caddyfile.tmpl" "${install_dir}/Caddyfile.tmpl"
-  rm -rf "${install_dir}/scripts"
-  cp -R "${install_dir}/.deploy-new/scripts" "${install_dir}/scripts"
-  chmod 0755 "${install_dir}/scripts/"*.sh
-  rm -rf "${install_dir}/.deploy-new"
-  docker rm -f "$cid" >/dev/null
-  trap - EXIT
+# desired_images — echo "service<TAB>image" for every service in the applied
+# model, i.e. the references this release runs.
+desired_images() {
+  $COMPOSE config --format json 2>/dev/null \
+    | jq -r '.services // {} | to_entries[] | "\(.key)\t\(.value.image // "")"' 2>/dev/null || true
 }
 
-# --- Deployment readiness and failure diagnostics (ADR-047) ---
+# is_one_shot SERVICE — true when the service's row declares `restart: "no"`,
+# which is the only one-shot marker (ADR-096 D8, ADR-098 D9). The declaration
+# validator forbids a healthcheck on such a row and requires one on every
+# long-running row, so the model is never ambiguous. The answer is cached per
+# run: the model cannot change while a verb runs.
+is_one_shot() {
+  if [ -z "${ONE_SHOT_SERVICES+x}" ]; then
+    ONE_SHOT_SERVICES="$($COMPOSE config --format json 2>/dev/null \
+      | jq -r '.services // {} | to_entries[] | select(.value.restart == "no") | .key' || true)"
+  fi
+  printf '%s\n' "$ONE_SHOT_SERVICES" | grep -qx "$1"
+}
+
+# service_running SERVICE — true when the applied stack has SERVICE running.
+service_running() {
+  $COMPOSE ps --services --status running 2>/dev/null | grep -qx "$1"
+}
+
+# ecr_login — authenticate docker against the registry the release pulls from.
+# The reference itself says where it lives. A failure warns instead of
+# aborting: the images may already be local, and the pull reports the real
+# cause.
+ecr_login() {
+  local ref registry
+  ref="$(desired_images | awk -F'\t' '$2 ~ /\.dkr\.ecr\./ { print $2; exit }')"
+  [ -n "$ref" ] || return 0
+  registry="${ref%@*}"
+  registry="${registry%%/*}"
+  if ! aws --region "$AWS_REGION" ecr get-login-password 2>/dev/null \
+    | docker login --username AWS --password-stdin "$registry" >/dev/null 2>&1; then
+    echo "WARNING: could not log in to $registry; continuing with the local images" >&2
+  fi
+}
+
+# --- Container inspection ----------------------------------------------------
 #
 # `docker compose up -d` returning 0 only proves the containers were created;
 # it says nothing about whether they came up. These helpers turn the exit code
 # into an actual readiness judgement and make a failure explain itself instead
-# of leaving a bare exit status behind.
+# of leaving a bare exit status behind (ADR-047).
 
 # container_probe CONTAINER_ID — echo "<state> <health|none> <exit code>".
 container_probe() {
   docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.ExitCode}}' \
     "$1" 2>/dev/null || echo "missing none 0"
-}
-
-# is_one_shot SERVICE — the same `*-migrate` / db-seed convention deploy.sh
-# uses to discover migrators; such a container is expected to exit, not run.
-is_one_shot() {
-  case "$1" in
-    *-migrate | db-seed) return 0 ;;
-  esac
-  return 1
 }
 
 # newest_container SERVICE — echo the id of the most recently created
@@ -343,41 +321,6 @@ wait_for_services_ready() {
   done
 }
 
-# --- Deployment plumbing never reaches a container (ADR-093 D4/D5) ---
-#
-# The four image references, the ECR prefix, the app name and the AWS region are
-# interpolation inputs for compose: the entry script exports them out of
-# deploy.config.json and nothing writes them to a file. They are not application
-# config, so a container that carries one is reading a file or an env list it
-# should not — and would be recreated by an unrelated release. The check runs
-# after convergence because only the running containers show what actually got
-# through; it lives here rather than in `doctor`, which cannot see the host's
-# containers (ADR-093 addendum: check placement).
-
-PLUMBING_ENV_KEYS="BACKEND_IMAGE WEB_SCANNER_IMAGE PENETRATION_RUNNER_IMAGE FRONTEND_IMAGE ECR_REPOSITORY_PREFIX APP_NAME AWS_REGION"
-
-# container_env_keys CONTAINER_ID — echo one "KEY" per environment variable.
-container_env_keys() {
-  docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null | cut -d= -f1
-}
-
-# assert_no_plumbing_env SERVICE... — fail the release when a container of the
-# stack carries a deployment plumbing key. Exited one-shots count: they read the
-# same env surface as the service they belong to.
-assert_no_plumbing_env() {
-  local svc cid key keys leaked=""
-  for svc in "$@"; do
-    cid="$(newest_container "$svc")"
-    [ -n "$cid" ] || continue
-    keys="$(container_env_keys "$cid")"
-    for key in $PLUMBING_ENV_KEYS; do
-      printf '%s\n' "$keys" | grep -qx "$key" || continue
-      leaked="$leaked $svc:$key"
-    done
-  done
-  [ -z "$leaked" ] || ready_fail "deployment plumbing reached the container env (ADR-093 D4):$leaked"
-}
-
 # report_deploy_failure CODE LINE — print the failing context plus the tail of
 # every one-shot container's log, then exit with the original code. Output is
 # bounded (40 + 80 lines per service) because SSM truncates plugin output at
@@ -413,8 +356,8 @@ report_deploy_failure() {
         # Migration/seed one-shots only matter when they failed.
         [ "$state" = "exited" ] && [ "${exit_code:-0}" -ne 0 ] || continue
         # The recovery steps below are Prisma's: they only explain a failed
-        # postgres-migrate, not an approval refusal, an expired plan, a tampered
-        # plan or state drift (ADR-094 发现 3).
+        # postgres-migrate, not an approval refusal, a bundle that failed its
+        # digest check or a failed pull (ADR-094 发现 3).
         case "$svc" in
           postgres-migrate) prisma_recovery=1 ;;
           clickhouse-migrate) clickhouse_recovery=1 ;;
@@ -437,7 +380,7 @@ report_deploy_failure() {
         echo "  2. select * from _prisma_migrations where finished_at is null and rolled_back_at is null;"
         echo "  3. fix the data/guard cause, then mark the failed row rolled back:"
         echo "     docker compose run --rm --no-deps -T postgres-migrate npx prisma migrate resolve --rolled-back <migration_name>"
-        echo "  4. rerun: ${INSTALL_DIR:-<install dir>}/scripts/deploy.sh"
+        echo "  4. apply the release again once the cause is fixed"
         echo "do not drop or rewrite data to get past a guard; it is protecting existing rows."
       } >&2
     fi
@@ -447,7 +390,7 @@ report_deploy_failure() {
         echo "  1. docker compose logs clickhouse-migrate   # confirm the failing statement"
         echo "  2. select * from _clickhouse_schema_migrations order by version;"
         echo "  3. fix the migration in the backend image as a new forward V<version> file"
-        echo "  4. publish a release, then rerun: ${INSTALL_DIR:-<install dir>}/scripts/deploy.sh"
+        echo "  4. apply the release again once the fix is published"
         echo "never edit an applied migration in place; ClickHouse migrations only move forward."
       } >&2
     fi
@@ -468,168 +411,93 @@ install_failure_trap() {
   trap 'report_deploy_failure "$?" "$LINENO"' ERR
 }
 
-# --- Release plan, report and the shared event log (ADR-092 D2, ADR-094) ---
+# --- Migration facts ---------------------------------------------------------
 #
-# A deploy must say what it is about to change, what it changed, and leave both
-# records where the other repository's pipeline can read them. The event log is
-# append-only and deploy.sh is its only writer; readers tail the last lines.
-#
-# The release plan is also the approval contract (ADR-094): its canonical JSON
-# is content-addressed (`planId = sha256(canonical plan JSON)`), written to
-# `release-notes/<planId>.json`, and `deploy.sh --apply <planId>` executes only
-# that file. Every fact is read from the instance — the merged compose model,
-# the containers, the databases, the image payloads and Secrets Manager — never
-# from a repository checkout, and a failed read aborts instead of degrading to
-# an empty plan.
-
-DEPLOY_EVENTS_FILE="deploy-events.jsonl"
-RELEASE_NOTES_DIR="release-notes"
-PLAN_SCHEMA_VERSION=1
-DEFAULT_PLAN_TTL_SECONDS=3600
-
-# ps_snapshot — echo the stack's containers as a normalized JSON array
-# [{service, name, id, image}]. `-a` is mandatory: one-shot migration and seed
-# containers have already exited and plain `ps` would hide them.
-ps_snapshot() {
-  $COMPOSE ps -a --format json 2>/dev/null \
-    | jq -cs 'flatten | map({service: (.Service // ""), name: (.Name // ""), id: (.ID // ""), image: (.Image // "")}) | sort_by(.service)' \
-      2>/dev/null || echo '[]'
-}
-
-# desired_images — echo "service<TAB>image" for every service in the merged
-# compose model, i.e. the references this run wants running.
-desired_images() {
-  $COMPOSE config --format json 2>/dev/null \
-    | jq -r '.services | to_entries[] | "\(.key)\t\(.value.image // "")"' 2>/dev/null || true
-}
-
-# desired_service_hashes — echo "service<TAB>hash" for every service in the
-# merged compose model. The hash has to be the value compose stores in the
-# com.docker.compose.config-hash label of the container it created, because
-# comparing the two is exactly the decision `up -d` makes. `config --hash` alone
-# is not that value for env_file services (it hashes before env_file resolution),
-# so the model is hashed through env_normalized_overlay. A failure is fatal — the
-# old dry-run text parser turned one into an empty plan (ADR-094 D5).
-desired_service_hashes() {
-  local model overlay out rc
-  model="$($COMPOSE config --format json 2>/dev/null)" || return 1
-  overlay="$(mktemp "${TMPDIR:-/tmp}/deploy-env-overlay.XXXXXX")" || return 1
-  if ! env_normalized_overlay "$model" >"$overlay"; then
-    rm -f "$overlay"
-    return 1
-  fi
-  out="$($COMPOSE -f "$overlay" config --hash '*' 2>/dev/null)"
-  rc=$?
-  rm -f "$overlay"
-  [ "$rc" -eq 0 ] || return 1
-  printf '%s\n' "$out" | awk 'NF == 2 { print $1 "\t" $2 }'
-}
-
-# env_normalized_overlay MODEL_JSON — write a compose overlay that replaces every
-# service's env_file with the environment the model already resolved. `config
-# --hash` hashes the definition *before* env_file resolution while the container
-# label carries the resolved value, so on compose 2.40 a service that reads
-# `env_file: ./.env` never compares equal: the plan reported it as `recreate` on
-# every run and stayed blind to env changes (R113-02/R113-04). Inlining the
-# resolved env makes the model hash and the label the same fact, so both an env
-# change and a compose edit show up as one recreate. `!reset` needs compose
-# >= 2.24, the same floor the profile-gated frontend already requires.
-env_normalized_overlay() {
-  printf '%s' "$1" | jq -r '
-    "services:",
-    (.services | to_entries[]
-     | "  \(.key|@json):",
-       "    env_file: !reset []",
-       (if ((.value.environment // {}) | length) > 0
-        then "    environment:",
-             (.value.environment | to_entries[]
-              | "      \(.key|@json): \(.value|@json)")
-        else empty end))'
-}
-
-# current_service_json SERVICE — echo the newest container of SERVICE as
-# {service, image, state, hash}; `{}` when the service has no container yet.
-current_service_json() {
-  local service="$1" cid image state hash
-  cid="$(newest_container "$service")"
-  if [ -z "$cid" ]; then
-    printf '{}'
-    return 0
-  fi
-  image="$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null || true)"
-  state="$(docker inspect --format '{{.State.Status}}' "$cid" 2>/dev/null || true)"
-  hash="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$cid" 2>/dev/null || true)"
-  [ "$hash" = "<no value>" ] && hash=""
-  jq -cn --arg service "$service" --arg image "$image" --arg state "$state" --arg hash "$hash" \
-    '{service: $service, image: $image, state: $state, hash: $hash}'
-}
-
-# release_plan_images_json — echo [{service, from, to}] for every service whose
-# running reference differs from the one the merged model asks for.
-release_plan_images_json() {
-  local service image current rows=""
-  while IFS="$(printf '\t')" read -r service image; do
-    [ -n "$service" ] && [ -n "$image" ] || continue
-    current="$(current_service_json "$service")"
-    rows="$rows$(printf '%s' "$current" \
-      | jq -r --arg service "$service" --arg to "$image" \
-        'select((.image // "") != $to) | [$service, (.image // ""), $to] | @tsv')"$'\n'
-  done < <(desired_images)
-  printf '%s' "$rows" \
-    | jq -Rcs 'split("\n") | map(select(length > 0) | split("\t") | {service: .[0], from: (.[1] // ""), to: (.[2] // "")})'
-}
-
-# release_plan_services_json HASHES — echo [{service, action}] for every service
-# `up -d` will create, recreate, start or run, by comparing the model's hash
-# with the container's. One-shots have already exited by definition, so they are
-# reported as `run` unless their definition changed (`recreate`).
-release_plan_services_json() {
-  local hashes="$1" service hash current current_hash state action rows=""
-  while IFS="$(printf '\t')" read -r service hash; do
-    [ -n "$service" ] || continue
-    current="$(current_service_json "$service")"
-    current_hash="$(printf '%s' "$current" | jq -r '.hash // ""')"
-    state="$(printf '%s' "$current" | jq -r '.state // ""')"
-    if is_one_shot "$service"; then
-      if [ -n "$state" ] && [ -n "$current_hash" ] && [ "$current_hash" != "$hash" ]; then
-        action="recreate"
-      else
-        action="run"
-      fi
-    elif [ -z "$state" ]; then
-      action="create"
-    elif [ -z "$current_hash" ] || [ "$current_hash" != "$hash" ]; then
-      action="recreate"
-    elif [ "$state" != "running" ]; then
-      action="start"
-    else
-      continue
-    fi
-    rows="$rows$service"$'\t'"$action"$'\n'
-  done <<<"$hashes"
-  printf '%s' "$rows" \
-    | jq -Rcs 'split("\n") | map(select(length > 0) | split("\t") | {service: .[0], action: .[1]})'
-}
+# What a database has applied is a fact the instance can read; what the release
+# carries is a fact CI wrote into `release.json` (ADR-098 D8). `--observe`
+# reports the applied sets, so it never pulls an image; `--apply` checks the
+# applied rows against the image it just pulled, because a migration that was
+# edited after being applied would fail there with a less specific message.
 
 # image_run_sh IMAGE SCRIPT — run a POSIX shell snippet inside IMAGE without a
-# network. Used to read migration payloads out of the image, which is what the
-# instance actually deploys (ADR-094 D5).
+# network. Used to read migration payloads out of the image the release runs.
 image_run_sh() {
   docker run --rm --network none --entrypoint sh "$1" -c "$2"
 }
 
-# postgres_pending_migrations_json — echo the migration names in the backend
-# image that are not applied in `_prisma_migrations`. Applied-but-modified
-# migrations and applied migrations whose file disappeared abort the plan: the
-# deployment would fail at the same point with a less specific message.
-postgres_pending_migrations_json() {
-  local applied shipped name checksum
-  local -a pending=()
+# backend_image — echo the reference the applied model runs for `backend`, or
+# nothing when the model declares no such row. Migration payloads come from this
+# image because it is the one the release deploys.
+backend_image() {
+  desired_images | awk -F'\t' '$1 == "backend" { print $2; exit }'
+}
+
+# postgres_applied_migrations — echo "name|checksum" for every applied Prisma
+# migration. A database that has never been migrated has no table yet; the guard
+# makes that "nothing applied" instead of a psql error.
+postgres_applied_migrations() {
+  if ! service_running postgres; then
+    echo "postgres is not running; nothing is applied" >&2
+    return 0
+  fi
+  printf '%s\n' \
+    "SELECT CASE WHEN to_regclass('_prisma_migrations') IS NULL THEN '' ELSE (SELECT coalesce(string_agg(migration_name || '|' || checksum, E'\\n' ORDER BY migration_name), '') FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL) END;" \
+    | $COMPOSE exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' \
+    || die "could not read _prisma_migrations from postgres"
+}
+
+# postgres_applied_migrations_json — the applied names as a JSON array.
+postgres_applied_migrations_json() {
+  postgres_applied_migrations | jq -Rcs 'split("\n") | map(select(length > 0) | split("|")[0])'
+}
+
+# clickhouse_module_roots — echo the --modules-root values declared by the
+# clickhouse-migrate row, so the check scans exactly the trees the one-shot will
+# scan.
+clickhouse_module_roots() {
+  $COMPOSE config --format json 2>/dev/null \
+    | jq -r '.services["clickhouse-migrate"].command // []
+             | if type == "array" then .[] else split(" ")[]
+             end
+             | select(startswith("--modules-root=")) | sub("^--modules-root="; "")'
+}
+
+# clickhouse_applied_versions — echo the versions `_clickhouse_schema_migrations`
+# records. A host without a clickhouse-migrate row has no such migration surface.
+clickhouse_applied_versions() {
+  if ! $COMPOSE config --services 2>/dev/null | grep -qx clickhouse-migrate; then
+    return 0
+  fi
+  if ! service_running clickhouse; then
+    echo "clickhouse is not running; nothing is applied" >&2
+    return 0
+  fi
+  local has_table
+  has_table="$($COMPOSE exec -T clickhouse sh -c \
+    'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --database "$CLICKHOUSE_DB" --query "EXISTS TABLE _clickhouse_schema_migrations"' \
+    2>/dev/null | tr -d '[:space:]')" \
+    || die "could not query clickhouse for _clickhouse_schema_migrations"
+  [ "$has_table" = "1" ] || return 0
+  $COMPOSE exec -T clickhouse sh -c \
+    'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --database "$CLICKHOUSE_DB" --query "SELECT version FROM _clickhouse_schema_migrations ORDER BY version"' \
+    2>/dev/null | tr -d '\r' \
+    || die "could not read _clickhouse_schema_migrations from clickhouse"
+}
+
+# clickhouse_applied_versions_json — the applied versions as a JSON array.
+clickhouse_applied_versions_json() {
+  clickhouse_applied_versions | jq -Rcs 'split("\n") | map(select(length > 0)) | unique | sort'
+}
+
+# verify_migrations_against_image — refuse a database whose applied set the
+# release image cannot explain: a migration that was edited after being applied,
+# or an applied migration the image no longer carries. The image is the one this
+# apply just pulled (ADR-098 D8), so the check reads the bytes that would run.
+verify_migrations_against_image() {
+  local applied shipped name checksum version file root
   local -A seen=()
-  applied="$(printf '%s\n' \
-    "SELECT migration_name, checksum FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL ORDER BY migration_name;" \
-    | $COMPOSE exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA')" \
-    || die "could not read _prisma_migrations from postgres; is the stack running?"
+
+  applied="$(postgres_applied_migrations)"
   while IFS='|' read -r name checksum; do
     [ -n "$name" ] || continue
     seen["$name"]="$checksum"
@@ -643,385 +511,170 @@ postgres_pending_migrations_json() {
       [ "${seen[$name]}" = "$checksum" ] \
         || die "migration $name was applied with a different checksum; add a new forward migration instead of editing it"
       unset "seen[$name]"
-    else
-      pending+=("$name")
     fi
   done <<<"$shipped"
   [ "${#seen[@]}" -eq 0 ] || die "applied migration(s) missing from $BACKEND_IMAGE: ${!seen[*]}"
-  if [ "${#pending[@]}" -eq 0 ]; then
-    printf '[]'
-  else
-    printf '%s\n' "${pending[@]}" | jq -Rcs 'split("\n") | map(select(length > 0))'
-  fi
-}
 
-# clickhouse_module_roots — echo the --modules-root values declared by the
-# clickhouse-migrate service, so the plan scans exactly the trees the one-shot
-# will scan.
-clickhouse_module_roots() {
-  $COMPOSE config --format json 2>/dev/null \
-    | jq -r '.services["clickhouse-migrate"].command // []
-             | if type == "array" then .[] else split(" ")[]
-             end
-             | select(startswith("--modules-root=")) | sub("^--modules-root="; "")'
-}
-
-# clickhouse_pending_migrations_json — echo the V<version> files in the backend
-# image that `_clickhouse_schema_migrations` has not recorded. Hosts without a
-# clickhouse-migrate service report an empty list.
-clickhouse_pending_migrations_json() {
-  if ! $COMPOSE config --services 2>/dev/null | grep -qx clickhouse-migrate; then
-    printf '[]'
-    return 0
-  fi
-  local roots root applied version file shipped
-  local -a pending=()
-  local -A seen=()
-  roots="$(clickhouse_module_roots)" || die "could not read the clickhouse-migrate command from the compose model"
-  [ -n "$roots" ] || die "clickhouse-migrate declares no --modules-root; the plan cannot know which trees to scan"
-  applied="$($COMPOSE exec -T clickhouse sh -c \
-    'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --database "$CLICKHOUSE_DB" --query "SELECT version FROM _clickhouse_schema_migrations ORDER BY version"' \
-    2>/dev/null)" \
-    || die "could not read _clickhouse_schema_migrations from clickhouse; is the stack running?"
+  seen=()
   while IFS= read -r version; do
-    version="$(printf '%s' "$version" | tr -d '\r')"
+    version="$(printf '%s' "$version" | tr -d '[:space:]')"
     [ -n "$version" ] || continue
     seen["$version"]=1
-  done <<<"$applied"
-  while IFS= read -r root; do
-    [ -n "$root" ] || continue
-    case "$root" in
-      *[!A-Za-z0-9_./-]*) die "unsafe --modules-root '$root' in clickhouse-migrate" ;;
-    esac
-    shipped="$(image_run_sh "$BACKEND_IMAGE" \
-      "for f in '$root'/*/clickhouse/migrations/V*.sql; do [ -f \"\$f\" ] || continue; basename \"\$f\"; done")" \
-      || die "could not read clickhouse migrations from $BACKEND_IMAGE"
-    while IFS= read -r file; do
-      [ -n "$file" ] || continue
-      version="${file#V}"
-      version="${version%%__*}"
-      [ -n "$version" ] || continue
-      if [ -n "${seen[$version]+x}" ]; then
-        unset "seen[$version]"
-      else
-        pending+=("$version")
-      fi
-    done <<<"$shipped"
-  done <<<"$roots"
+  done <<<"$(clickhouse_applied_versions)"
+  if [ "${#seen[@]}" -gt 0 ]; then
+    local roots
+    roots="$(clickhouse_module_roots)" || die "could not read the clickhouse-migrate command from the compose model"
+    [ -n "$roots" ] || die "clickhouse-migrate declares no --modules-root; the applied migrations cannot be checked"
+    while IFS= read -r root; do
+      [ -n "$root" ] || continue
+      case "$root" in
+        *[!A-Za-z0-9_./-]*) die "unsafe --modules-root '$root' in clickhouse-migrate" ;;
+      esac
+      shipped="$(image_run_sh "$BACKEND_IMAGE" \
+        "for f in '$root'/*/clickhouse/migrations/V*.sql; do [ -f \"\$f\" ] || continue; basename \"\$f\"; done")" \
+        || die "could not read clickhouse migrations from $BACKEND_IMAGE"
+      while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        version="${file#V}"
+        version="${version%%__*}"
+        if [ -n "${seen[$version]+x}" ]; then
+          unset "seen[$version]"
+        fi
+      done <<<"$shipped"
+    done <<<"$roots"
+  fi
   [ "${#seen[@]}" -eq 0 ] || die "applied clickhouse migration(s) missing from $BACKEND_IMAGE: ${!seen[*]}"
-  if [ "${#pending[@]}" -eq 0 ]; then
-    printf '[]'
-  else
-    printf '%s\n' "${pending[@]}" | jq -Rcs 'split("\n") | map(select(length > 0)) | unique | sort'
-  fi
 }
 
-# --- The environment secret: one read, one render (ADR-093, ADR-094) ---
+# --- The actual state --------------------------------------------------------
 #
-# The secret is the desired env surface; `.env` at the install root is only its
-# rendered cache for compose. A plan must describe the model `--apply` will run,
-# and `--apply` re-renders `.env` before it converges, so planning against the
-# previous render would approve one model and execute another (ADR-094 D5,
-# 补记 C). `--plan` / `--apply` therefore render `.env` from the secret before
-# they compare anything, and both go through load_env_secret so the render and
-# the plan's env fact come from the same read.
+# `--observe` is the only reader: it exports what this instance measures and
+# changes nothing — no file, no container, no image pull (ADR-098 D3/D8).
 
-# load_env_secret — fetch the environment secret once per run into
-# ENV_SECRET_JSON. It must be called in this shell, never inside `$(…)`: a
-# failed read has to abort the run here, because a command substitution would
-# hand the empty string to the renderer and truncate `.env` (R113-01).
-load_env_secret() {
-  [ -z "${ENV_SECRET_FETCHED:-}" ] || return 0
-  local secret_id
-  secret_id="$(json_val "$ENV_CONFIG" secretId)"
-  ENV_SECRET_JSON="$(aws --region "$AWS_REGION" secretsmanager get-secret-value \
-    --secret-id "$secret_id" --query SecretString --output text)" \
-    || die "could not read secret $secret_id"
-  [ -n "$ENV_SECRET_JSON" ] || die "secret $secret_id is empty"
-  ENV_SECRET_FETCHED=1
+# stack_snapshot_json — echo {service: {image, container}} for the containers
+# the applied stack has, one-shots included (`-a`: an exited migrator is a fact
+# too). A service with no container is absent, which reads as "not running".
+stack_snapshot_json() {
+  local services svc cid image rows=""
+  services="$($COMPOSE ps -a --services 2>/dev/null | sort -u)"
+  for svc in $services; do
+    cid="$(newest_container "$svc")"
+    [ -n "$cid" ] || continue
+    image="$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null || true)"
+    rows="${rows}${svc}"$'\t'"${image}"$'\t'"${cid}"$'\n'
+  done
+  printf '%s' "$rows" | jq -Rs '
+    [split("\n")[] | select(length > 0) | split("\t")
+     | {key: .[0], value: {image: .[1], container: .[2]}}] | from_entries'
 }
 
-# env_secret_json — echo the secret JSON, loading it on first use. Safe in an
-# argument position once load_env_secret has run in this shell, because the
-# cache then makes the subshell copy a no-op read.
-env_secret_json() {
-  load_env_secret
-  printf '%s' "$ENV_SECRET_JSON"
+# deployed_release_id — echo the release this host runs, or nothing.
+deployed_release_id() {
+  [ -f "${INSTALL_DIR}/${DEPLOYED_FILE}" ] || return 0
+  jq -r '.releaseId // ""' "${INSTALL_DIR}/${DEPLOYED_FILE}" 2>/dev/null || true
 }
 
-# render_env_file SECRET_JSON DEST — write the secret as KEY=VALUE lines for
-# compose's env_file. jq -R escapes newlines as \n; the shell never re-parses
-# these lines, they are written raw and compose reads them line by line with
-# "export KEY=VALUE" semantics. The mode is 600 because the file holds the
-# secret's values; the caller's umask is restored before returning. The file is
-# replaced atomically: an empty secret or a failed transform must leave the
-# previous `.env` in place (R113-01).
-render_env_file() {
-  local secret="$1" dest="$2" old_umask tmp
-  [ -n "$secret" ] || die "refusing to render $dest: the secret body is empty"
-  old_umask="$(umask)"
-  umask 077
-  tmp="$(mktemp "${dest}.XXXXXX")" || {
-    umask "$old_umask"
-    die "cannot create a temporary file next to $dest"
-  }
-  if ! printf '%s' "$secret" \
-    | jq -r 'to_entries[] | "\(.key)=\(.value | tostring | gsub("\n"; "\\n"))"' >"$tmp"; then
-    rm -f "$tmp"
-    umask "$old_umask"
-    die "could not render $dest from the secret"
-  fi
-  if ! mv -f "$tmp" "$dest"; then
-    rm -f "$tmp"
-    umask "$old_umask"
-    die "could not replace $dest"
-  fi
-  umask "$old_umask"
-  chmod 600 "$dest"
+# observed_state_json — the document CI reads: what runs now, what the databases
+# applied, the secret's key set and digest, and the release this host runs.
+observed_state_json() {
+  local services postgres clickhouse keys release_id
+  services="$(stack_snapshot_json)"
+  postgres="$(postgres_applied_migrations_json)"
+  clickhouse="$(clickhouse_applied_versions_json)"
+  keys="$(secret_keys_json)" || die "the environment secret is not a JSON object"
+  release_id="$(deployed_release_id)"
+  jq -cn --arg environment "$ENVIRONMENT" --arg releaseId "$release_id" \
+    --argjson services "$services" --argjson postgres "$postgres" \
+    --argjson clickhouse "$clickhouse" --argjson secretKeys "$keys" \
+    --arg secretDigest "$(secret_digest)" '
+    {environment: $environment,
+     releaseId: $releaseId,
+     services: $services,
+     migrations: {postgres: {applied: $postgres}, clickhouse: {applied: $clickhouse}},
+     secretKeys: $secretKeys,
+     secretDigest: $secretDigest}'
 }
 
-# release_plan_env_json — echo [{key, services}] for every key in the Secrets
-# Manager secret and the services whose resolved compose model reads it. The
-# model is the truth (ADR-093 D4): a key only backend reads appears only there,
-# and a key no service reads lists an empty service set.
-release_plan_env_json() {
-  local secret_string keys_json services_json model secret_id
-  secret_string="$(env_secret_json)"
-  secret_id="$(json_val "$ENV_CONFIG" secretId)"
-  keys_json="$(printf '%s' "$secret_string" | jq -c 'keys | sort')" \
-    || die "secret $secret_id is not a JSON object"
-  model="$($COMPOSE config --format json 2>/dev/null)" || die "the merged compose model is unavailable"
-  services_json="$(printf '%s' "$model" \
-    | jq -c '[.services | to_entries[] | {service: .key, keys: ((.value.environment // {}) | keys)}]')" \
-    || die "could not read the service env surface from the compose model"
-  jq -cn --argjson keys "$keys_json" --argjson services "$services_json" '
-    [$keys[] as $key
-     | {key: $key,
-        services: ([$services[] | select(.keys | index($key)) | .service] | sort)}]
-    | sort_by(.key)'
+# --- The release bundle ------------------------------------------------------
+#
+# A release is an immutable bundle identified by `releaseId`, the sha256 of the
+# canonical list of its members' `{path, sha256}` pairs (ADR-098 D1). CI writes
+# it to `releases/<releaseId>/` in the release bucket; `--apply` fetches the
+# four members, recomputes the digest and refuses anything else.
+
+# release_id_of_dir DIR — recompute the release id from a bundle's bytes.
+# `jq -S -c` sorts the keys inside each pair, and RELEASE_MEMBERS is already in
+# path byte order, so this reproduces `computeReleaseId` from @devbie/deploy-stack.
+release_id_of_dir() {
+  local dir="$1" members="" member
+  for member in "${RELEASE_MEMBERS[@]}"; do
+    [ -f "${dir}/${member}" ] || return 1
+    members="${members}${member}"$'\t'"$(sha256_file "${dir}/${member}")"$'\n'
+  done
+  printf '%s' "$members" | jq -Rcs '
+      split("\n") | map(select(length > 0) | split("\t") | {path: .[0], sha256: .[1]})' \
+    | jq -S -c . | tr -d '\n' | sha256_text
 }
 
-# release_plan_json CREATED EXPIRES IMAGES SERVICES MIGRATIONS ENV — assemble
-# the schemaVersion 1 plan and canonicalize it (sorted keys, no whitespace).
-release_plan_json() {
-  jq -cn --argjson schemaVersion "$PLAN_SCHEMA_VERSION" \
-    --arg created "$1" --arg expires "$2" \
-    --argjson images "$3" --argjson services "$4" \
-    --argjson migrations "$5" --argjson env "$6" \
-    '{schemaVersion: $schemaVersion, createdAt: $created, expiresAt: $expires,
-      images: $images, services: $services, migrations: $migrations, env: $env}' \
-    | jq -S -c .
+# fetch_release_bundle RELEASE_ID DEST — copy the four members out of the
+# release bucket. A member that is missing fails the run before anything on
+# this host changes: the fetch is `apply`'s first step (ADR-098 D5).
+fetch_release_bundle() {
+  local release_id="$1" dest="$2" bucket member
+  bucket="$(secret_value RELEASE_BUCKET)"
+  [ -n "$bucket" ] \
+    || die "the environment secret carries no RELEASE_BUCKET; release $release_id cannot be fetched"
+  for member in "${RELEASE_MEMBERS[@]}"; do
+    aws --region "$AWS_REGION" s3 cp --only-show-errors \
+      "s3://${bucket}/${RELEASES_PREFIX}/${release_id}/${member}" "${dest}/${member}" >/dev/null \
+      || die "could not fetch ${member} of release $release_id from s3://${bucket}/${RELEASES_PREFIX}/${release_id}/; the stack is untouched"
+  done
 }
 
-# service_running SERVICE — true when the merged stack has SERVICE running.
-service_running() {
-  $COMPOSE ps --services --status running 2>/dev/null | grep -qx "$1"
-}
-
-# compute_release_plan [allow-degraded] — echo the canonical plan for the
-# desired model and the instance it would converge. `--plan` / `--apply` call
-# it strict: every fact must be readable. The no-argument convergence passes
-# `allow-degraded`, because a stopped stack must still be recoverable by the
-# same command; in that case the unreadable database facts are recorded as
-# empty with a warning instead of blocking the recovery.
-compute_release_plan() {
-  local allow_degraded="${1:-false}"
-  local ttl="${DEPLOY_PLAN_TTL_SECONDS:-$DEFAULT_PLAN_TTL_SECONDS}" created expires_epoch
-  local hashes images services migrations env postgres clickhouse
-  case "$ttl" in
-    '' | *[!0-9]*) die "DEPLOY_PLAN_TTL_SECONDS must be a positive integer; got: $ttl" ;;
+# validate_release_bundle RELEASE_ID DIR — the three identity refusals
+# (ADR-098 D4): the schema version this instance reads, the digest the bytes
+# hash to, and the environment they were assembled for. Echoes nothing.
+validate_release_bundle() {
+  local release_id="$1" dir="$2" schema actual release_environment
+  case "$release_id" in
+    '' | *[!0-9a-f]*) die "invalid release id: $release_id (expected 64 lowercase hex characters)" ;;
   esac
-  [ "$ttl" -gt 0 ] || die "DEPLOY_PLAN_TTL_SECONDS must be a positive integer; got: $ttl"
-  hashes="$(desired_service_hashes)" || die "the compose model is unavailable (config --hash)"
-  [ -n "$hashes" ] || die "the compose model declares no services"
-  images="$(release_plan_images_json)"
-  services="$(release_plan_services_json "$hashes")"
-  if [ "$allow_degraded" = true ]; then
-    if service_running postgres; then
-      postgres="$(postgres_pending_migrations_json)" || {
-        echo "WARNING: postgres migration facts are unavailable; the deploy event records none" >&2
-        postgres='[]'
-      }
-    else
-      echo "WARNING: postgres is not running; the deploy event records no pending migrations" >&2
-      postgres='[]'
-    fi
-    if $COMPOSE config --services 2>/dev/null | grep -qx clickhouse-migrate && ! service_running clickhouse; then
-      echo "WARNING: clickhouse is not running; the deploy event records no pending migrations" >&2
-      clickhouse='[]'
-    else
-      clickhouse="$(clickhouse_pending_migrations_json)" || {
-        echo "WARNING: clickhouse migration facts are unavailable; the deploy event records none" >&2
-        clickhouse='[]'
-      }
-    fi
-  else
-    postgres="$(postgres_pending_migrations_json)"
-    clickhouse="$(clickhouse_pending_migrations_json)"
-  fi
-  migrations="$(jq -cn --argjson postgres "$postgres" --argjson clickhouse "$clickhouse" \
-    '{postgres: $postgres, clickhouse: $clickhouse}')"
-  env="$(release_plan_env_json)"
-  created="$(utc_now)"
-  expires_epoch=$(( $(epoch_of_iso8601 "$created") + ttl ))
-  release_plan_json "$created" "$(iso8601_of_epoch "$expires_epoch")" "$images" "$services" "$migrations" "$env"
+  [ "${#release_id}" -eq 64 ] || die "invalid release id: $release_id (expected 64 lowercase hex characters)"
+  [ -f "${dir}/release.json" ] \
+    || die "release $release_id carries no release.json; refusing to apply a bundle that cannot be verified"
+  schema="$(jq -r '.schemaVersion // 0' "${dir}/release.json" 2>/dev/null)" \
+    || die "release.json of $release_id is not valid JSON"
+  [ "$schema" = "$RELEASE_SCHEMA_VERSION" ] \
+    || die "release $release_id carries schemaVersion $schema; this instance reads $RELEASE_SCHEMA_VERSION"
+  actual="$(release_id_of_dir "$dir")" \
+    || die "release $release_id is incomplete: one of ${RELEASE_MEMBERS[*]} is missing"
+  [ "$actual" = "$release_id" ] \
+    || die "the bundle fetched for $release_id hashes to $actual; refusing to apply content nobody approved"
+  release_environment="$(jq -r '.environment // ""' "${dir}/release.json")"
+  [ "$release_environment" = "$ENVIRONMENT" ] \
+    || die "release $release_id was assembled for '${release_environment:-no environment}', this instance is $ENVIRONMENT"
 }
 
-# --- Content addressing and plan validation (ADR-094 D1/D2) ---
-
-utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-
-# epoch_of_iso8601 TIMESTAMP — GNU date first, BSD date second.
-epoch_of_iso8601() {
-  if date -u -d "$1" +%s >/dev/null 2>&1; then
-    date -u -d "$1" +%s
-  else
-    date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$1" +%s
-  fi
-}
-
-# iso8601_of_epoch EPOCH — GNU date first, BSD date second.
-iso8601_of_epoch() {
-  if date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ >/dev/null 2>&1; then
-    date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ
-  else
-    date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ
-  fi
-}
-
-# sha256_text — hash stdin as hex; the platform has sha256sum or shasum.
-sha256_text() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | cut -d' ' -f1
-  else
-    shasum -a 256 | cut -d' ' -f1
-  fi
-}
-
-# plan_id_of_text JSON — the planId is the hash of the canonical bytes without a
-# trailing newline, so any reader recomputes it with
-# `jq -S -c . <plan> | tr -d '\n' | sha256sum`. Canonicalizing here means the
-# id does not depend on how the caller happened to order the keys.
-plan_id_of_text() { printf '%s' "$1" | jq -S -c . | tr -d '\n' | sha256_text; }
-
-plan_canonical_of_file() { jq -S -c . "$1"; }
-
-plan_id_of_file() {
-  local canonical
-  canonical="$(plan_canonical_of_file "$1")" || return 1
-  plan_id_of_text "$canonical"
-}
-
-plan_file_for_id() { printf '%s/%s/%s.json' "$INSTALL_DIR" "$RELEASE_NOTES_DIR" "$1"; }
-
-plan_body_of_file() {
-  jq -S -c '{images: .images, services: .services, migrations: .migrations, env: .env}' "$1"
-}
-
-plan_body_of_text() {
-  printf '%s' "$1" | jq -S -c '{images: .images, services: .services, migrations: .migrations, env: .env}'
-}
-
-# plan_changed_fields APPROVED CURRENT — echo the fact groups whose content
-# differs, space separated, for the drift refusal message. Field names stay
-# unquoted: `changed: services`, not `changed: "services"` (ADR-094 发现 4).
-plan_changed_fields() {
-  jq -nr --argjson approved "$1" --argjson current "$2" '
-    ["images", "services", "migrations", "env"] as $fields
-    | [$fields[] as $field | select($approved[$field] != $current[$field]) | $field]
-    | join(" ")'
-}
-
-# plan_is_expired FILE — 0 expired, 1 still valid, 2 unreadable.
-plan_is_expired() {
-  local expires
-  expires="$(jq -r '.expiresAt // ""' "$1" 2>/dev/null)" || return 2
-  [ -n "$expires" ] || return 2
-  [ "$(epoch_of_iso8601 "$(utc_now)")" -lt "$(epoch_of_iso8601 "$expires")" ] && return 1
-  return 0
-}
-
-# plan_is_executed PLAN_ID — true when the event log already records this
-# planId; a plan is single-use (ADR-094 D2).
-plan_is_executed() {
-  local file="${INSTALL_DIR}/${DEPLOY_EVENTS_FILE}"
-  [ -f "$file" ] || return 1
-  grep -qF "\"planId\":\"$1\"" "$file"
-}
-
-# write_release_plan PLAN — write release-notes/<planId>.json and echo the id.
-write_release_plan() {
-  local plan="$1" canonical id dir file
-  canonical="$(printf '%s' "$plan" | jq -S -c .)" || die "could not canonicalize the release plan"
-  id="$(plan_id_of_text "$canonical")"
-  dir="${INSTALL_DIR}/${RELEASE_NOTES_DIR}"
-  mkdir -p "$dir" || die "cannot create $dir"
-  file="${dir}/${id}.json"
-  # No trailing newline: the file's own bytes are the canonical form, so
-  # `sha256sum < release-notes/<planId>.json` reproduces its name.
-  printf '%s' "$canonical" >"$file" || die "cannot write $file"
-  printf '%s' "$id"
-}
-
-# print_release_plan PLAN_ID PLAN — human-readable summary; the id stays the
-# machine-readable output of `deploy.sh --plan`.
-print_release_plan() {
-  printf '%s' "$2" | jq -r --arg id "$1" '
-    "=== release plan \($id) ===",
-    "expires: \(.expiresAt)",
-    "images:",
-    (if (.images | length) == 0 then "  none"
-     else (.images[] | "  \(.service): \(.from // "<none>") -> \(.to)") end),
-    "services:",
-    (if (.services | length) == 0 then "  none"
-     else (.services[] | "  \(.service): \(.action)") end),
-    "migrations:",
-    "  postgres: \(if (.migrations.postgres | length) == 0 then "none" else (.migrations.postgres | join(", ")) end)",
-    "  clickhouse: \(if (.migrations.clickhouse | length) == 0 then "none" else (.migrations.clickhouse | join(", ")) end)",
-    "env:",
-    (if (.env | length) == 0 then "  none"
-     else (.env[] | "  \(.key): \(if (.services | length) == 0 then "no service" else (.services | join(", ")) end)") end)'
-}
-
-# write_plan_override PLAN_FILE OUT — render the approved image references as a
-# compose override, so `--apply` converges to the plan's `to` values rather than
-# to whatever the caller or the host config happens to say now. Returns 1 when
-# the plan changes no image.
-write_plan_override() {
-  local plan_file="$1" out="$2" count
-  count="$(jq -r '.images | length' "$plan_file")" || die "could not read $plan_file"
-  [ "$count" -gt 0 ] || return 1
-  jq -r '"services:\n" + ([.images[] | "  \(.service):\n    image: \"\(.to)\""] | join("\n"))' \
-    "$plan_file" >"$out" || die "could not write $out"
-}
-
-# plan_image_writes PLAN_FILE — echo "configKey<TAB>reference" for every image
-# change that has a key in deploy.config.json.
-plan_image_writes() {
-  jq -r '
-    {backend: "backendImageTag", frontend: "frontendImageTag",
-     "web-scanner": "webScannerImageTag", "penetration-runner": "penetrationRunnerImageTag"} as $keys
-    | .images[] | select($keys[.service] != null and .to != "")
-    | "\($keys[.service])\t\(.to)"' "$1"
-}
-
-# release_plan_approval ENV_CONFIG — echo the approval object, or nothing when
-# this environment explicitly declares that it does not require approval.
-# `approvalRequired` defaults to true: a host that has not declared anything is
-# treated as protected, and staging opts out with an explicit false. No
-# environment name is known here.
-release_plan_approval() {
-  local env_config="$1" required by ref
-  required="$(jq -r 'if has("approvalRequired") then .approvalRequired else true end' "$env_config")" \
-    || die "could not read approvalRequired from $env_config"
-  case "$required" in
+# release_bundle_approval DIR — echo the approval object, or nothing when the
+# release needs none. The host's `env.config.json` and the bundle's
+# `release.json` both decide, so a bundle can tighten the policy but never relax
+# it (ADR-098 D4). Approval is an external signal: the two environment variables
+# are the record of who approved what.
+release_bundle_approval() {
+  local dir="$1" bundle_required required=false by ref
+  bundle_required="$(jq -r 'if has("approvalRequired") then (.approvalRequired | tostring) else "" end' \
+    "${dir}/release.json")"
+  case "$bundle_required" in
     true | false) ;;
-    *) die "approvalRequired in $env_config must be true or false; got: $required" ;;
+    *) die "release.json must carry approvalRequired as true or false; got: ${bundle_required:-nothing}" ;;
   esac
+  if [ "$bundle_required" = true ] || [ "${HOST_APPROVAL_REQUIRED:-false}" = true ]; then
+    required=true
+  fi
   by="${DEPLOY_APPROVED_BY:-}"
   ref="${DEPLOY_APPROVAL_REF:-}"
   if [ "$required" = true ] && { [ -z "$by" ] || [ -z "$ref" ]; }; then
-    die "this environment requires approval: set DEPLOY_APPROVED_BY and DEPLOY_APPROVAL_REF for --apply"
+    die "this release requires approval: set DEPLOY_APPROVED_BY and DEPLOY_APPROVAL_REF for --apply"
   fi
   if [ -z "$by" ] && [ -z "$ref" ]; then
     return 0
@@ -1031,30 +684,84 @@ release_plan_approval() {
   jq -cn --arg by "$by" --arg at "$(utc_now)" --arg ref "$ref" '{by: $by, at: $at, ref: $ref}'
 }
 
-# validate_release_plan PLAN_ID — die unless the approved plan exists, matches
-# its id, has not expired and was never executed. Echoes the plan file path.
-validate_release_plan() {
-  local plan_id="$1" plan_file expired=0
-  case "$plan_id" in
-    '' | *[!0-9a-f]*) die "invalid plan id: $plan_id (expected 64 lowercase hex characters)" ;;
-  esac
-  [ "${#plan_id}" -eq 64 ] || die "invalid plan id: $plan_id (expected 64 lowercase hex characters)"
-  plan_file="$(plan_file_for_id "$plan_id")"
-  [ -f "$plan_file" ] || die "release plan not found: $plan_file"
-  [ "$(plan_id_of_file "$plan_file")" = "$plan_id" ] \
-    || die "release plan $plan_file does not match id $plan_id; the file was modified after approval"
-  [ "$(jq -r '.schemaVersion // 0' "$plan_file")" = "$PLAN_SCHEMA_VERSION" ] \
-    || die "release plan $plan_id has an unsupported schemaVersion"
-  plan_is_expired "$plan_file" || expired=$?
-  case "$expired" in
-    0) die "release plan $plan_id expired at $(jq -r '.expiresAt' "$plan_file")" ;;
-    1) ;;
-    *) die "release plan $plan_id has no readable expiresAt" ;;
-  esac
-  if plan_is_executed "$plan_id"; then
-    die "release plan $plan_id was already executed; generate a new plan with --plan"
+# verify_env_keys_complete DIR — die unless the secret carries every key the
+# bundle's `env.keys.json` declares. Compose interpolates a missing key as the
+# empty string, so this is the only place that can turn "a key the release reads
+# is absent" into a failure instead of a container that starts misconfigured.
+verify_env_keys_complete() {
+  local dir="$1" missing
+  missing="$(jq -r --argjson secret "$(secret_keys_json)" '
+    [.services // {} | to_entries[] | .value[]] | unique
+    | map(select(. as $key | ($secret | index($key)) == null)) | join(", ")' "${dir}/env.keys.json")" \
+    || die "could not read env.keys.json from the release bundle"
+  [ -z "$missing" ] || die "the environment secret lacks key(s) this release declares: $missing"
+}
+
+# land_release_bundle DIR — replace the install root's artifacts with the
+# bundle's members. Staged first, then moved into place, so no reader ever sees
+# half a release; `--apply` is the only caller (ADR-098 D3/D5).
+land_release_bundle() {
+  local dir="$1" member
+  for member in "${RELEASE_MEMBERS[@]}"; do
+    cp "${dir}/${member}" "${INSTALL_DIR}/.${member}.release" \
+      || die "could not stage ${member} at the install root"
+  done
+  for member in "${RELEASE_MEMBERS[@]}"; do
+    mv -f "${INSTALL_DIR}/.${member}.release" "${INSTALL_DIR}/${member}" \
+      || die "could not replace ${member} at the install root"
+  done
+}
+
+# print_release_manifest DIR RELEASE_ID — the human-readable summary an operator
+# reads in the SSM output before convergence. The manifest is a projection of
+# the bundle's compose file and env key surface (ADR-098 D1), so it never
+# disagrees with what runs.
+print_release_manifest() {
+  jq -r --arg id "$2" '
+    "=== release \($id) ===",
+    "environment: \(.environment) (approvalRequired: \(.approvalRequired))",
+    "images:",
+    (if (.images | length) == 0 then "  none"
+     else (.images[] | "  \(.service): \(.image)") end),
+    "migrations:",
+    "  postgres: \(if (.migrations.postgres | length) == 0 then "none" else (.migrations.postgres | join(", ")) end)",
+    "  clickhouse: \(if (.migrations.clickhouse | length) == 0 then "none" else (.migrations.clickhouse | join(", ")) end)",
+    "env keys: \(.env | length)"' "$1/release.json"
+}
+
+# --- The record of what ran --------------------------------------------------
+
+# ps_snapshot — echo the stack's containers as a normalized JSON array
+# [{service, name, id, image}]. `-a` is mandatory: one-shot migration and seed
+# containers have already exited and plain `ps` would hide them.
+ps_snapshot() {
+  $COMPOSE ps -a --format json 2>/dev/null \
+    | jq -cs 'flatten | map({service: (.Service // ""), name: (.Name // ""), id: (.ID // ""), image: (.Image // "")}) | sort_by(.service)' \
+      2>/dev/null || echo '[]'
+}
+
+# release_apply_kind RELEASE_ID — how this apply relates to what runs now
+# (ADR-098 D4, R114-08): `apply` for a new release, `replay` when it is the
+# deployed one (the secret-rotation path), and `rollback` when the id was
+# applied before and has since been superseded. The instance cannot order two
+# bundles, so "applied before and not deployed now" is as precise as the fact
+# gets; it is recorded instead of refused.
+release_apply_kind() {
+  local release_id="$1" current events="${INSTALL_DIR}/${EVENTS_FILE}"
+  current="$(deployed_release_id)"
+  if [ -z "$current" ]; then
+    printf 'apply'
+    return 0
   fi
-  printf '%s' "$plan_file"
+  if [ "$current" = "$release_id" ]; then
+    printf 'replay'
+    return 0
+  fi
+  if [ -f "$events" ] && grep -qF "\"releaseId\":\"$release_id\"" "$events"; then
+    printf 'rollback'
+  else
+    printf 'apply'
+  fi
 }
 
 # deploy_report_json BEFORE AFTER — echo the containers this run actually
@@ -1072,102 +779,96 @@ deploy_report_json() {
   '
 }
 
-# print_change_lines CHANGES — render a plan or report array as one line per
-# entry, or a single line saying nothing changed.
+# print_change_lines REPORT — one line per replaced container, or a single line
+# saying nothing changed.
 print_change_lines() {
   printf '%s' "$1" | jq -r '
     if length == 0 then "no service changes"
-    else .[] | "\(.service) \(.action // "recreated"): \(.from // "<none>") -> \(.to // "")"
+    else .[] | "\(.service) replaced: \(.from // "<none>") -> \(.to // "")"
     end'
 }
 
-# deploy_summary_json PLAN PLAN_ID REPORT — echo one compact JSON line for chat
-# notifications: the planId, the counts a reader decides on, and the services
-# this run actually replaced. The full plan and report stay in
-# `deploy-events.jsonl` and the SSM output; a notification that forwarded the
-# whole plan drowned those three facts in the per-key env listing (ADR-094
-# amendment B).
+# deploy_summary_json RELEASE_ID KIND REPORT SECRET_DIGEST — one compact JSON
+# line for the pipeline's chat notification: which release ran, how it relates
+# to the previous one, and the containers it replaced. The full manifest and
+# report stay in the SSM output and the event log.
 deploy_summary_json() {
-  jq -cn --argjson plan "$1" --arg planId "$2" --argjson report "$3" '
-    {planId: $planId,
-     images: ($plan.images | length),
+  jq -cn --arg releaseId "$1" --arg kind "$2" --argjson report "$3" --arg secretDigest "$4" '
+    {releaseId: $releaseId,
+     kind: $kind,
      recreated: [$report[].service],
-     migrations: {postgres: ($plan.migrations.postgres | length),
-                  clickhouse: ($plan.migrations.clickhouse | length)},
-     envKeys: ($plan.env | length)}'
+     secretDigest: $secretDigest}'
 }
 
-# record_deploy_event PLAN REPORT WROTE PLAN_ID [APPROVAL_JSON] — append one
-# line to the shared event log at the install root. `planId` makes a plan
-# single-use (ADR-094), and `approval` is present only when the environment
-# required or received one. Append-only, so a reader never races a rewrite; a
-# failed append warns instead of failing an already-converged deploy.
+# write_deployed_state RELEASE_ID — rewrite the actual-state record after a
+# convergence: per row the container, the digest it runs, when that container
+# went live and which release put it there; plus the environment, the release,
+# the time and the secret digest (ADR-098 D6). A row whose container is
+# unchanged keeps its earlier timestamp and release, so the record answers
+# "since when" per row rather than "when was this release applied". The
+# replacement is atomic, so a reader never sees a half-written record.
+write_deployed_state() {
+  local release_id="$1" previous='{}' services at tmp
+  if [ -f "${INSTALL_DIR}/${DEPLOYED_FILE}" ]; then
+    previous="$(cat "${INSTALL_DIR}/${DEPLOYED_FILE}" 2>/dev/null)" || previous='{}'
+    [ -n "$previous" ] || previous='{}'
+  fi
+  services="$(stack_snapshot_json)"
+  at="$(utc_now)"
+  tmp="$(mktemp "${INSTALL_DIR}/.${DEPLOYED_FILE}.XXXXXX")" \
+    || die "cannot create a temporary file beside ${DEPLOYED_FILE}"
+  if ! jq -n --arg environment "$ENVIRONMENT" --arg releaseId "$release_id" \
+    --arg at "$at" --arg secretDigest "$(secret_digest)" \
+    --argjson services "$services" --argjson previous "$previous" '
+    ($previous.services // {}) as $old
+    | {environment: $environment,
+       releaseId: $releaseId,
+       deployedAt: $at,
+       secretDigest: $secretDigest,
+       services: ($services
+         | to_entries
+         | map(. as $row
+           | ($row.value.image // "") as $image
+           | ($row.value.container // "") as $container
+           | {key: $row.key,
+              value: (if ($old[$row.key].container // "") == $container
+                      then {container: $container,
+                            image: $image,
+                            deployedAt: ($old[$row.key].deployedAt // $at),
+                            releaseId: ($old[$row.key].releaseId // $releaseId)}
+                      else {container: $container, image: $image, deployedAt: $at, releaseId: $releaseId} end)})
+         | from_entries)}' >"$tmp"; then
+    rm -f "$tmp"
+    die "could not write ${DEPLOYED_FILE}; the previous record was left untouched"
+  fi
+  chmod 644 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "${INSTALL_DIR}/${DEPLOYED_FILE}" || die "could not replace ${DEPLOYED_FILE}"
+}
+
+# record_deploy_event RELEASE_ID KIND REPORT APPROVAL — append one line to the
+# shared event log at the install root. `releaseId` plus `kind` is what tells a
+# replay from a rollback (R114-08); `approval` is present only when one was
+# required or given. Append-only, so a reader never races a rewrite; a failed
+# append warns instead of failing an already-converged deploy.
 record_deploy_event() {
-  local plan="$1" report="$2" wrote="$3" plan_id="$4" approval="${5:-}"
-  local file="${INSTALL_DIR}/${DEPLOY_EVENTS_FILE}" line
+  local release_id="$1" kind="$2" report="$3" approval="$4"
+  local file="${INSTALL_DIR}/${EVENTS_FILE}" line
   if [ -n "$approval" ]; then
-    line="$(jq -cn --arg ts "$(utc_now)" --arg planId "$plan_id" \
-      --argjson plan "$plan" --argjson report "$report" --argjson wrote "$wrote" --argjson approval "$approval" \
-      '{ts: $ts, planId: $planId, wrote: $wrote, plan: $plan, report: $report, approval: $approval}' \
+    line="$(jq -cn --arg ts "$(utc_now)" --arg environment "${ENVIRONMENT:-}" \
+      --arg releaseId "$release_id" --arg kind "$kind" --arg secretDigest "$(secret_digest)" \
+      --argjson report "$report" --argjson approval "$approval" \
+      '{ts: $ts, environment: $environment, releaseId: $releaseId, kind: $kind, secretDigest: $secretDigest, report: $report, approval: $approval}' \
       2>/dev/null)" || line=""
   else
-    line="$(jq -cn --arg ts "$(utc_now)" --arg planId "$plan_id" \
-      --argjson plan "$plan" --argjson report "$report" --argjson wrote "$wrote" \
-      '{ts: $ts, planId: $planId, wrote: $wrote, plan: $plan, report: $report}' 2>/dev/null)" || line=""
+    line="$(jq -cn --arg ts "$(utc_now)" --arg environment "${ENVIRONMENT:-}" \
+      --arg releaseId "$release_id" --arg kind "$kind" --arg secretDigest "$(secret_digest)" \
+      --argjson report "$report" \
+      '{ts: $ts, environment: $environment, releaseId: $releaseId, kind: $kind, secretDigest: $secretDigest, report: $report}' \
+      2>/dev/null)" || line=""
   fi
   if [ -z "$line" ]; then
     echo "WARNING: could not format the deploy event; $file not updated" >&2
     return 0
   fi
   printf '%s\n' "$line" >>"$file" || echo "WARNING: could not append to $file" >&2
-}
-
-# resolve_region CONFIG_FILE — echo the AWS region. Precedence: the config
-# file's "region" key (if present and non-empty), then the EC2 instance
-# metadata service, then a hard error.
-resolve_region() {
-  local file="$1" region="" token
-  if [ -f "$file" ]; then
-    region="$(jq -r '.region // ""' "$file" 2>/dev/null || true)"
-  fi
-  if [ -z "$region" ]; then
-    token="$(curl -sf --max-time 60 -X PUT http://169.254.169.254/latest/api/token \
-      -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)"
-    if [ -n "$token" ]; then
-      region="$(curl -sf --max-time 60 -H "X-aws-ec2-metadata-token: $token" \
-        http://169.254.169.254/latest/meta-data/placement/region || true)"
-    fi
-  fi
-  [ -n "$region" ] || die "region unresolved: set \"region\" in $file (IMDS unavailable)"
-  echo "$region"
-}
-
-# export_deploy_env CONFIG — export every deployment key the compose model
-# interpolates. Nothing is written to a file (ADR-093 amendment A): the process
-# environment is the only channel, so a missing value fails the compose call
-# instead of interpolating to empty.
-export_deploy_env() {
-  local file="$1"
-  resolve_image_tags "$file"
-  APP_NAME="$(json_val "$file" appName)"
-  export APP_NAME
-  ECR_REPOSITORY_PREFIX="$(json_val "$file" ecrRepositoryPrefix)"
-  export ECR_REPOSITORY_PREFIX
-  AWS_REGION="$(resolve_region "$file")"
-  export AWS_REGION
-}
-
-# init_compose [OVERRIDE_FILE] — build the compose command shared by every
-# script (ADR-093 D2). Three layers merge in a fixed order; datastore services
-# live in the host's compose.datastores.yml, so no module-rendered layer exists
-# any more. Interpolation reads .env (application keys) plus the deployment keys
-# the entry script exported from deploy.config.json — deployment plumbing is
-# never written to a file and never reaches a container. The optional override
-# is the last layer and carries only the approved plan's image references
-# (ADR-094); it wins over every layer beneath it.
-init_compose() {
-  COMPOSE="docker compose --project-directory ${INSTALL_DIR} -f ${INSTALL_DIR}/compose.framework.yml -f ${INSTALL_DIR}/compose.datastores.yml -f ${INSTALL_DIR}/compose.application.yml --env-file ${INSTALL_DIR}/.env"
-  if [ -n "${1:-}" ]; then
-    COMPOSE="$COMPOSE -f $1"
-  fi
 }

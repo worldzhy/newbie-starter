@@ -5,7 +5,8 @@
 #   - migrations: npx prisma migrate deploy (one-shot "postgres-migrate" service,
 #                 applied from the host's prisma/migrations; ADR-036)
 #   - first seed: npx prisma db seed  (one-shot "db-seed" service)
-#   - deploy/:    extracted from the image onto the host by start.sh
+#   - deploy/:    staged onto the host with the release package (rendered
+#                 artifacts plus the operational scripts)
 # The full devDependencies are therefore kept in the runtime image (prisma CLI
 # and tsx are devDependencies), mirroring the proven nightwatch-backend
 # production image. Host repos that extend this template may layer in their
@@ -52,8 +53,9 @@ COPY --from=build /app/prisma.config.ts ./prisma.config.ts
 COPY --from=build /app/tsconfig.json ./tsconfig.json
 COPY --from=build /app/package.json ./package.json
 COPY --from=build /app/package-lock.json ./package-lock.json
-# deploy/ is extracted from this image onto the host (compose files, Caddyfile
-# template, operational scripts). The host never clones the repository.
+# deploy/ travels with the release package: the rendered compose model, the
+# Caddyfile, the per-service env key lists and the operational scripts. The host
+# never clones the repository and never renders (devbie ADR-096 D5).
 COPY --from=build /app/deploy /deploy
 
 USER node

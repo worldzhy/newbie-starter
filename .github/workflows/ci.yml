@@ -62,25 +62,25 @@ jobs:
       - name: Test
         run: npm test
 
-      # ADR-080: per-service image tag resolution sits on the deployment path.
-      # A regression here silently deploys the wrong image under a plausible
-      # tag, so the contract is gated rather than reviewed by eye.
+      # ADR-080/ADR-098: the deploy scripts are the release path, and a
+      # regression there silently deploys the wrong thing. The suite covers the
+      # bundle digest, the three identity refusals of `--apply`, the replay /
+      # rollback record, and the failure report.
       - name: Deploy script behaviour tests
         run: npm run test:deploy
 
       - name: Build
         run: npm run build
 
-      # ADR-008 verification chain #3: the merged three-layer compose model
-      # must stay valid, including the UI-less shape (frontend is gated
-      # behind the "ui" profile; caddy marks that dependency required: false).
-      - name: Validate merged compose model
-        working-directory: deploy
+      # ADR-096 D1 / ADR-097 D4: the declaration is the only description of what
+      # runs, and `doctor` runs the same validator `deploy-stack render` runs. A
+      # generated project always has the install manifest; the template repo does
+      # not, so an empty one is materialized for this check only (the same
+      # stance the Dockerfile takes for its build).
+      - name: Validate the stack declaration
         run: |
-          printf 'APP_NAME=ci-smoke\nBACKEND_IMAGE=placeholder/backend:ci\nFRONTEND_IMAGE=placeholder/frontend:ci\n' > .env
-          docker compose -f compose.framework.yml -f compose.datastores.yml -f compose.application.yml config --quiet
-          COMPOSE_PROFILES=ui docker compose -f compose.framework.yml -f compose.datastores.yml -f compose.application.yml config --quiet
-          rm .env
+          [ -f newbie-modules.json ] || printf '{"registry":null,"modules":[]}\n' > newbie-modules.json
+          npx newbie doctor
 
       # Image gate (R15-06): generated apps deploy this Dockerfile, so a broken
       # build must fail here instead of at the consumer's first deployment.

@@ -20,7 +20,7 @@
     "start:dev": "nest start --watch",
     "start:prod": "node dist/src/main.js",
     "test": "node --import tsx --test src/**/*.test.ts",
-    "test:deploy": "bash deploy/test/image-tags.test.sh && bash deploy/test/start-boot.test.sh && bash deploy/test/plumbing-keys.test.sh && bash deploy/test/release-plan.test.sh && bash deploy/test/failure-report.test.sh && bash deploy/test/compose-env.test.sh"
+    "test:deploy": "bash deploy/test/failure-report.test.sh && bash deploy/test/apply.test.sh"
   },
   "dependencies": {
     "@devbie/newbie": "^1.22.0",
@@ -43,7 +43,7 @@
     "rxjs": "^7.8.1"
   },
   "devDependencies": {
-    "@devbie/newbie-cli": "^1.28.0",
+    "@devbie/newbie-cli": "^1.30.1",
     "@devbie/style-guide": "^1.8.0",
     "@nestjs/cli": "^12.0.15",
     "@nestjs/schematics": "^12.0.17",

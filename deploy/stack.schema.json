@@ -78,8 +78,12 @@
     "service": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["image"],
+      "required": ["owner", "image"],
       "properties": {
+        "owner": {
+          "description": "Who may change this row: `framework` rows arrive as change patches (PR) from the framework, `host` rows are edited here (ADR-096 D2).",
+          "enum": ["framework", "host"]
+        },
         "image": { "$ref": "#/definitions/image" },
         "migration": {
           "description": "Release fact: what this row does to stored data when its image changes. Anything but `none` requires a human approval in every environment.",
@@ -89,7 +93,7 @@
         "restart": { "enum": ["no", "always", "unless-stopped", "on-failure"] },
         "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
         "env": {
-          "description": "Keys this container reads. Values come from the environment secret; a declared key the secret lacks fails the plan, so optional keys stay out of the list.",
+          "description": "Keys this container reads. Values come from the environment secret; a declared key the secret lacks fails the release, so optional keys stay out of the list.",
           "type": "array",
           "items": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" },
           "uniqueItems": true
@@ -103,6 +107,34 @@
           "type": "object",
           "additionalProperties": false,
           "properties": { "memory": { "type": "string", "pattern": "^[0-9]+(b|k|m|g)$" } }
+        },
+        "ulimits": {
+          "description": "Resource ceilings the container needs, e.g. `{ nofile: { soft: 262144, hard: 262144 } }`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["soft", "hard"],
+            "properties": {
+              "soft": { "type": "integer", "minimum": 1 },
+              "hard": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        "read_only": {
+          "description": "Mount the container filesystem read-only; the writable paths a row still needs belong in `tmpfs`.",
+          "type": "boolean"
+        },
+        "tmpfs": {
+          "description": "Writable in-memory paths a read-only row still needs, e.g. `[\"/tmp\"]`.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^/" },
+          "uniqueItems": true
+        },
+        "stopGrace": {
+          "description": "Time between SIGTERM and SIGKILL, e.g. `30s`. Raise it for a row that drains connections.",
+          "type": "string",
+          "pattern": "^[0-9]+(ms|s|m)$"
         },
         "healthcheck": { "$ref": "#/definitions/healthcheck" },
         "activationGroup": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
