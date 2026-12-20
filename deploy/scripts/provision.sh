@@ -25,9 +25,9 @@ REGION="$(TOKEN=$(curl -sf --max-time 60 -X PUT http://169.254.169.254/latest/ap
 
 log() { echo "[provision $(date -Is)] $*"; }
 
-# First-boot runbook (ADR-006 C1): after provisioning, create the two host
-# config files at INSTALL_DIR before running start.sh — deploy.config.json
-# and env.config.json (schema: scripts/lib.sh). Deploys never overwrite them.
+# First-boot runbook (ADR-006 C1): after provisioning, create the environment
+# identity file at INSTALL_DIR before any deploy verb runs — env.config.json
+# (schema: scripts/lib.sh). Deploys never overwrite it.
 
 # --- Base packages ------------------------------------------------------------
 # AL2023 ships AWS CLI v2 as `awscli-2`; the `aws-cli` name does not exist there,
@@ -35,12 +35,12 @@ log() { echo "[provision $(date -Is)] $*"; }
 dnf install -y dnf-utils device-mapper-persistent-data lvm2 jq awscli-2 cronie
 systemctl enable --now crond
 
-# Environment suffix for the CloudWatch log group. Derived from the env secret
-# id (<app>/<env>/env) rather than a new UserData variable: any UserData change
-# replaces the EC2 instance, so the environment must not come from there. Read
-# after jq is installed, and tolerate a missing config file on first boot.
-ENV_NAME="$(jq -r '.secretId // ""' "${INSTALL_DIR}/env.config.json" 2>/dev/null | awk -F/ '{print $2}' || true)"
-ENV_NAME="${ENV_NAME:-prod}"
+# Environment suffix for the CloudWatch log group. Read from the environment
+# identity rather than a new UserData variable: any UserData change replaces the
+# EC2 instance, so the environment must not come from there. Read after jq is
+# installed, and tolerate a missing config file on first boot.
+ENV_NAME="$(jq -r '.environment // ""' "${INSTALL_DIR}/env.config.json" 2>/dev/null || true)"
+ENV_NAME="${ENV_NAME:-production}"
 
 # --- Docker -------------------------------------------------------------------
 if ! command -v docker >/dev/null 2>&1; then

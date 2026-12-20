@@ -45,24 +45,23 @@ Business code — `src/application/`, `src/modules/`, your Prisma models outside
 
 ## Production deploy assets (`deploy/`)
 
-`deploy/` ships a reference single-host production stack (Docker Compose behind Caddy, S3 backups, CloudWatch metrics). Files fall into three ownership classes:
+`deploy/` ships a reference single-host production stack (Docker Compose behind Caddy, S3 backups, CloudWatch metrics). One declaration describes it, and the files fall into three ownership classes:
 
-- **Framework-synced** — `scripts/*.sh`, `compose.framework.yml`, `Caddyfile.tmpl`: owned by this template and kept byte-identical in consuming projects via `newbie template update`; never edit them downstream.
-- **Host-owned compose layers** — `compose.datastores.yml` defines every stateful service (ADR-093; scaffolded once, never overwritten) and `compose.application.yml` is the host-private overlay tooling never touches. Scripts always run docker compose with `compose.framework.yml`, `compose.datastores.yml` and `compose.application.yml` in that order.
+- **Framework-synced** — `scripts/*.sh`, `stack.schema.json`: owned by this template and kept byte-identical in consuming projects via `newbie template update`; never edit them downstream.
+- **Declaration** — `stack.yml` is the only hand-written description of what runs on the host (ADR-096 D1): one row per service, one edge per relation, environment differences as cells. `newbie create` ships a complete, deployable copy once and the host owns it afterwards; framework changes to rows arrive as PR patches.
 - **Scaffold defaults** — `clickhouse/config.d/memory.xml`: copied by `create` but never synced; tune per host.
-- **Not in the template** — `env.template` (secret manifest), `aws/stack.yml` (CloudFormation), and the two host config JSONs (`deploy.config.json` / `env.config.json`; schema in `scripts/lib.sh`) are host-owned and live outside the template.
+- **Not in the template** — `env.template` (secret manifest), `aws/stack.yml` (CloudFormation), `environments/<env>/env.config.json` (environment identity: app name, domain, ACME address, approval requirement, activation groups), and the instance-side `env.config.json` + rendered artifacts (`compose.yml`, `Caddyfile`, `env.keys.json`) are host-owned and live outside the template.
 
-### Release plan and approval (ADR-094)
+### Render in CI, execute one approved plan (ADR-096 D5/D11, ADR-097)
 
-`deploy/scripts/deploy.sh` has three actions:
+The instance never renders and never computes a difference; it holds three facts and two verbs:
 
-- `deploy.sh` — converge the whole stack to `deploy.config.json` (unchanged default).
-- `deploy.sh --plan` — render `.env` from the secret and compute the release plan; nothing is converged. Writes `release-notes/<planId>.json` and prints the `planId`.
-- `deploy.sh --apply <planId>` — execute exactly that plan once, after validating that the file still hashes to its id, has not expired, was never executed, and still matches the host state.
+- `newbie deploy-stack render --env <staging|production> --release <release.json>` renders the artifacts in CI from `stack.yml`, the environment identity and the release's pinned image digests: `compose.yml`, `Caddyfile`, `env.keys.json`. They ship with the release package.
+- `newbie deploy-stack plan --env <env> --release <release.json> --observed <observed.json>` compares the declaration with what the instance reported and writes `plans/<planId>.json`, where `planId` is the sha256 of the plan's canonical body without its own id.
+- `deploy.sh --observe` exports that actual state as JSON (running image per row, container config hashes, the hashes the shipped artifacts resolve to, pending migrations, the secret's key set) and changes nothing.
+- `deploy.sh --apply <planId>` executes exactly that plan and records the result in `deployed.json` (per row: digest, when it went live, which plan) and `events.jsonl`.
 
-A plan is canonical JSON addressed by `planId = sha256(canonical plan JSON)` and carries four fact groups — image references, service actions, pending migrations and the secret-key × service mapping — but no commit list. Every fact is read from the instance (compose model, containers, databases, image payloads, Secrets Manager); any failed read aborts instead of producing an empty plan. The compose model is resolved after `.env` is re-rendered from the secret, and service hashes are taken on a model with the resolved `environment` inlined (`env_file: !reset []`), so a service action reflects an env change as well as a compose edit (ADR-094 amendment C). Plans expire after 1 hour by default (`DEPLOY_PLAN_TTL_SECONDS`).
-
-Approval is an external signal, not a command: `approvalRequired` in the host's `env.config.json` defaults to `true` (fail closed), so a host that needs no approval must declare `false` explicitly (staging does; prod keeps `true`). `--apply` then requires `DEPLOY_APPROVED_BY` plus `DEPLOY_APPROVAL_REF`. The event log (`deploy-events.jsonl`) records `planId` and, when present, `approval: {by, at, ref}`; `deploy.sh` remains its only writer.
+`--apply` refuses four things before it touches a container: an expired plan, a plan the event log already records, a plan whose artifacts hash differently or whose stack facts no longer hold, and a plan that requires an approval the caller did not bring. Approval is an external signal, not a command: the plan carries `approvalRequired` (computed where the environment identity and the migrations were known), and `--apply` requires `DEPLOY_APPROVED_BY` plus `DEPLOY_APPROVAL_REF` when it is true. A refusal writes no event — a refusal is not a release.
 
 ## Built-in monitoring (optional, env-gated)
 
