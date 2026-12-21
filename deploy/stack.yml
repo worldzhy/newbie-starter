@@ -144,7 +144,12 @@ services:
       - "caddy_data:/data"
       - "caddy_config:/config"
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/healthz"]
+      # A plain-HTTP probe of `/healthz` cannot work: Caddy answers 308 to
+      # `https://127.0.0.1`, and no certificate covers that address inside the
+      # container, so the check never leaves `starting` (measured 2026-12-21).
+      # The admin endpoint answers only while the process serves its loaded
+      # config; that the site itself serves is checked by the apply workflow.
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/"]
       interval: 30s
       timeout: 5s
       retries: 3

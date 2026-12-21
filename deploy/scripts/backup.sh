@@ -186,14 +186,17 @@ backup_redis() {
 }
 
 backup_clickhouse() {
-  # Direct-to-S3 via the ephemeral <service>-backup container. A fresh
-  # deployment has no application tables yet; clickhouse-backup fails on an
-  # empty server ("no tables for backup"). Distinguish that from a broken
+  # Direct-to-S3 through the upstream clickhouse-backup image, run as a one-off
+  # container. It is not a stack row: the rendered model carries only the
+  # `newbie.backup-engine` label (ADR-096 D1), so a helper service has nowhere
+  # to come from and `--profile backup` selects nothing.
+  # A fresh deployment has no application tables yet; clickhouse-backup fails on
+  # an empty server ("no tables for backup"). Distinguish that from a broken
   # ClickHouse: the exec below already fails the script when the server is
-  # unreachable, so an empty-but-healthy server skips instead of
-  # false-failing.
+  # unreachable, so an empty-but-healthy server skips instead of false-failing.
   local service="$1"
-  local user pass prefix tables bytes
+  local user pass prefix tables bytes cid network env_file
+  local image="altinity/clickhouse-backup:2.8.1"
   user="$(env_value CLICKHOUSE_USER)"
   pass="$(env_value CLICKHOUSE_PASSWORD)"
   prefix="clickhouse/${RUN_ID}/"
@@ -204,8 +207,36 @@ backup_clickhouse() {
     clickhouse-client --user "$user" --query \
     "SELECT count() FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')")"
   if [ "$tables" -gt 0 ]; then
-    $COMPOSE --profile backup run --rm "${service}-backup" create_remote "$RUN_ID" >/dev/null
-    $COMPOSE --profile backup run --rm "${service}-backup" delete_remote older-than 14d >/dev/null || true
+    cid="$(newest_container "$service")"
+    [ -n "$cid" ] || { echo "no ${service} container to back up" >&2; return 1; }
+    # The helper reaches the server by its compose service name, so it joins the
+    # network the server actually runs on rather than a guessed project name.
+    network="$(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$cid")"
+    # Every value goes through an env file, not `-e KEY=value`: argv is readable
+    # in `ps`, which is exactly what the two password comments above avoid.
+    env_file="$WORKDIR/clickhouse-backup.env"
+    {
+      printf 'CLICKHOUSE_HOST=%s\n' "$service"
+      # clickhouse-backup speaks the native protocol, not HTTP.
+      printf 'CLICKHOUSE_PORT=9000\n'
+      printf 'CLICKHOUSE_USERNAME=%s\n' "$user"
+      printf 'CLICKHOUSE_PASSWORD=%s\n' "$pass"
+      printf 'REMOTE_STORAGE=s3\n'
+      printf 'S3_BUCKET=%s\n' "$BUCKET"
+      printf 'S3_PATH=clickhouse\n'
+      printf 'S3_REGION=%s\n' "$REGION"
+      printf 'S3_ACL=private\n'
+      printf 'LOG_LEVEL=info\n'
+    } > "$env_file"
+    chmod 0600 "$env_file"
+    # The server's data directory holds the backup files create_remote uploads;
+    # it is mounted where this image expects it.
+    docker run --rm --network "$network" --env-file "$env_file" \
+      -v "${INSTALL_DIR}/data/${service}:/var/lib/clickhouse" \
+      "$image" create_remote "$RUN_ID" >/dev/null
+    docker run --rm --network "$network" --env-file "$env_file" \
+      -v "${INSTALL_DIR}/data/${service}:/var/lib/clickhouse" \
+      "$image" delete_remote older-than 14d >/dev/null || true
     bytes="$(aws --region "$REGION" s3 ls --recursive --summarize "s3://${BUCKET}/${prefix}" | awk '/Total Size/{print $3}')"
     record_engine clickhouse success "${bytes:-0}" "$(( $(now_ms) - CURRENT_ENGINE_START ))" "$prefix"
   else
