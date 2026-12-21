@@ -160,6 +160,9 @@ ecr_login
 # The only image action of any verb: before this line the host may hold no layer
 # of this release, and a failed pull leaves every container untouched (D5).
 $COMPOSE pull
+# The host's own scripts ship inside that image too, and a release that fixes
+# one must land it here: nothing else writes them after the first bootstrap.
+refresh_host_scripts "$BACKEND_IMAGE"
 verify_migrations_against_image
 
 # How this run relates to what is deployed now: a new release, a replay of the

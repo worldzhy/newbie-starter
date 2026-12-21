@@ -712,6 +712,47 @@ land_release_bundle() {
   done
 }
 
+# refresh_host_scripts IMAGE — replace the host's own scripts with the ones the
+# release image carries. The image is the single distribution channel (ADR-012),
+# and the bundle holds content only, not code: without this step a corrected
+# backup.sh or deploy.sh reaches nothing but a rebuilt host or a replayed user
+# data, which is exactly the manual surgery ADR-098 set out to remove.
+#
+# Each file lands beside its target and is renamed into place, so the shell
+# running this apply keeps reading its own inode instead of a half-written file;
+# the new code takes effect on the next invocation. A script the image dropped
+# is removed, because a distribution directory must not keep a reader nothing
+# calls any more.
+refresh_host_scripts() {
+  local image="$1" target="${INSTALL_DIR}/scripts" stage cid src name base
+  [ -n "$image" ] || die "no image to read the host scripts from"
+  [ -d "$target" ] || die "no ${target} to refresh"
+  stage="$(mktemp -d "${INSTALL_DIR}/.scripts-stage.XXXXXX")" \
+    || die "could not stage the host scripts"
+  cid="$(docker create "$image" true)" || die "could not read ${image}"
+  if ! docker cp "${cid}:/deploy/scripts/." "$stage/" >/dev/null 2>&1; then
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+    rm -rf "$stage"
+    die "${image} carries no /deploy/scripts"
+  fi
+  docker rm -f "$cid" >/dev/null 2>&1 || true
+  for src in "$target"/*.sh; do
+    [ -e "$src" ] || continue
+    base="$(basename "$src")"
+    [ -e "${stage}/${base}" ] || rm -f "$src"
+  done
+  for src in "$stage"/*.sh; do
+    [ -e "$src" ] || continue
+    base="$(basename "$src")"
+    install -m 0755 "$src" "${target}/.${base}.new" \
+      || { rm -rf "$stage"; die "could not stage ${base}"; }
+    mv -f "${target}/.${base}.new" "${target}/${base}" \
+      || { rm -rf "$stage"; die "could not replace ${base}"; }
+  done
+  rm -rf "$stage"
+  echo "host scripts refreshed from ${image}"
+}
+
 # print_release_manifest DIR RELEASE_ID — the human-readable summary an operator
 # reads in the SSM output before convergence. The manifest is a projection of
 # the bundle's compose file and env key surface (ADR-098 D1), so it never
