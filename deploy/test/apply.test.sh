@@ -2,7 +2,7 @@
 # Behaviour tests for the instance side of the release contract (devbie
 # ADR-098 D1/D4, ADR-096 D8).
 #
-# The contract under test: a release is an immutable bundle of four members,
+# The contract under test: a release is an immutable bundle of five members,
 # identified by the sha256 of their `{path, sha256}` list, so the instance
 # recomputes the same id from the bytes it fetched; `--apply` refuses a bundle
 # that does not hash to the requested id, one assembled for another environment,
@@ -56,12 +56,17 @@ MANIFEST_FIXTURE='{
   "environment": "staging",
   "approvalRequired": false,
   "images": [{ "service": "backend", "image": "repo/app@sha256:aaa" }],
+  "runtimeImages": [{ "name": "engine", "image": "repo/engine@sha256:bbb" }],
   "migrations": { "postgres": [], "clickhouse": [] },
   "env": [{ "key": "APP_KEY", "services": ["backend"] }]
 }
 '
+RUNTIME_IMAGES_FIXTURE='{
+  "engine": "repo/engine@sha256:bbb"
+}
+'
 
-# make_bundle DIR — write the four members the way CI packs them and echo the id.
+# make_bundle DIR — write the five members the way CI packs them and echo the id.
 make_bundle() {
   local dir="$1"
   mkdir -p "$dir"
@@ -69,6 +74,7 @@ make_bundle() {
   printf '%s' "$CADDY_FIXTURE" >"$dir/Caddyfile"
   printf '%s' "$KEYS_FIXTURE" >"$dir/env.keys.json"
   printf '%s' "$MANIFEST_FIXTURE" >"$dir/release.json"
+  printf '%s' "$RUNTIME_IMAGES_FIXTURE" >"$dir/runtime-images.json"
   release_id_of_dir "$dir"
 }
 
@@ -239,7 +245,7 @@ landed=0
 for member in "${RELEASE_MEMBERS[@]}"; do
   [ -f "$INSTALL_DIR/$member" ] && landed=$((landed + 1))
 done
-[ "$landed" -eq 4 ] && ok "landing writes all four bundle members" || bad "landing writes all four bundle members: $landed"
+[ "$landed" -eq 5 ] && ok "landing writes all five bundle members" || bad "landing writes all five bundle members: $landed"
 
 # 8. A replay of the deployed release is not a rollback; a superseded id is, and
 #    it is recorded rather than refused (ADR-098 D4, R114-08).
@@ -268,6 +274,10 @@ cat >"$TMP/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 case "${1:-}" in
   inspect) echo "${STUB_IMAGE:-repo/app@sha256:aaa}" ;;
+  pull)
+    [ "${DOCKER_PULL_FAILS:-0}" = "1" ] && exit 1
+    [ -n "${DOCKER_PULL_LOG:-}" ] && printf '%s\n' "${2:-}" >>"$DOCKER_PULL_LOG"
+    ;;
 esac
 exit 0
 STUB
@@ -316,6 +326,52 @@ else
 fi
 [ "$(cat "$TMP/probe.env")" = "KEEP=1" ] && ok "a refused render leaves the previous file in place" \
   || bad "a refused render leaves the previous file in place"
+
+# 11. Runtime images ride the bundle (ADR-099 D2/D4): the file names the images
+#     no row declares, `--apply` pulls every ref, and a pull that fails stops the
+#     run instead of leaving an engine missing when the code first needs it.
+[ "$(runtime_image_refs "$BUNDLE")" = "repo/engine@sha256:bbb" ] \
+  && ok "the bundle names its runtime images" \
+  || bad "the bundle names its runtime images: $(runtime_image_refs "$BUNDLE")"
+
+EMPTY_RUNTIME="$TMP/empty-runtime"
+mkdir -p "$EMPTY_RUNTIME"
+printf '{}\n' >"$EMPTY_RUNTIME/runtime-images.json"
+[ -z "$(runtime_image_refs "$EMPTY_RUNTIME")" ] \
+  && ok "a release with no runtime image yields an empty list" \
+  || bad "a release with no runtime image yields an empty list"
+
+PULL_LOG="$TMP/pulled.txt"
+(
+  export PATH="$TMP/bin:$PATH" DOCKER_PULL_LOG="$PULL_LOG"
+  prepull_runtime_images "$BUNDLE"
+) >/dev/null 2>&1 || bad "the runtime images are pulled"
+grep -qxF "repo/engine@sha256:bbb" "$PULL_LOG" 2>/dev/null \
+  && ok "the runtime image is pulled by digest" || bad "the runtime image is pulled by digest"
+
+if (
+  export PATH="$TMP/bin:$PATH" DOCKER_PULL_FAILS=1
+  prepull_runtime_images "$BUNDLE"
+) >/dev/null 2>&1; then
+  bad "a failed runtime pull is fatal"
+else
+  ok "a failed runtime pull is fatal"
+fi
+
+TAGGED="$TMP/tagged-runtime"
+mkdir -p "$TAGGED"
+printf '{"engine": "repo/engine:latest"}\n' >"$TAGGED/runtime-images.json"
+if (prepull_runtime_images "$TAGGED") >/dev/null 2>&1; then
+  bad "a tag in runtime-images.json is refused"
+else
+  ok "a tag in runtime-images.json is refused"
+fi
+
+if (prepull_runtime_images "$EMPTY_RUNTIME/missing") >/dev/null 2>&1; then
+  bad "a release without runtime-images.json is refused"
+else
+  ok "a release without runtime-images.json is refused"
+fi
 
 if [ "$failures" -eq 0 ]; then
   echo "all apply tests passed"

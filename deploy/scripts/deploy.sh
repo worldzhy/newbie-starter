@@ -161,6 +161,10 @@ ecr_login
 # The only image action of any verb: before this line the host may hold no layer
 # of this release, and a failed pull leaves every container untouched (D5).
 $COMPOSE pull
+# Containers no row declares — the images a row's code creates at run time — are
+# outside `compose pull`, so the bundle names them in `runtime-images.json` and
+# this pulls them too (ADR-099 D4).
+prepull_runtime_images "$INSTALL_DIR"
 # The host's own scripts ship inside that image too, and a release that fixes
 # one must land it here: nothing else writes them after the first bootstrap.
 refresh_host_scripts "$BACKEND_IMAGE"
