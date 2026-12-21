@@ -113,10 +113,11 @@ if [ "$MODE" = "observe" ]; then
   load_env_secret
   render_env_file "$ENV_SECRET_JSON" "$OBSERVE_ENV_FILE"
   # No image is pulled and no manifest is read: the applied migration sets come
-  # from the databases, and the release this host runs comes from
-  # `deployed.json` (ADR-098 D8). Progress goes to stderr because stdout is the
-  # JSON CI parses.
-  observed_state_json
+  # from the databases, the release this host runs comes from `deployed.json`
+  # (ADR-098 D8), and the value changes come from comparing this rendering with
+  # the applied `.env`. Progress goes to stderr because stdout is the JSON CI
+  # parses.
+  observed_state_json "$OBSERVE_ENV_FILE"
   exit 0
 fi
 
