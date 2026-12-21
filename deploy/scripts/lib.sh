@@ -175,6 +175,47 @@ render_env_file() {
   chmod 600 "$dest"
 }
 
+# secret_value_changes_json APPLIED_ENV_FILE LIVE_ENV_FILE — name the keys whose
+# value differs between the secret this host applied and the secret it reads now
+# (ADR-098 D7): `changed` (rendered differently), `added` (only in the live
+# secret) and `removed` (only in what was applied). Both sides come out of
+# `render_env_file`, so the escape can never make equal values look different.
+# Key names are not secrets — the observed state already reports the whole key
+# set — and the values stay on this host: only names are echoed. `null` when
+# there is no applied env file: a host that never converged has nothing to differ
+# from, and an absent answer must not read as "nothing changed".
+secret_value_changes_json() {
+  local applied="$1" live="$2"
+  [ -f "$applied" ] || {
+    printf 'null'
+    return 0
+  }
+  awk '
+    FNR == NR {
+      eq = index($0, "=")
+      if (eq == 0) next
+      applied[substr($0, 1, eq - 1)] = substr($0, eq + 1)
+      next
+    }
+    {
+      eq = index($0, "=")
+      if (eq == 0) next
+      live[substr($0, 1, eq - 1)] = substr($0, eq + 1)
+    }
+    END {
+      for (key in live) {
+        if (!(key in applied)) print "added\t" key
+        else if (live[key] != applied[key]) print "changed\t" key
+      }
+      for (key in applied) if (!(key in live)) print "removed\t" key
+    }' "$applied" "$live" \
+    | jq -Rcs '
+      split("\n") | map(select(length > 0) | split("\t"))
+      | {changed: [.[] | select(.[0] == "changed") | .[1]] | sort,
+         added: [.[] | select(.[0] == "added") | .[1]] | sort,
+         removed: [.[] | select(.[0] == "removed") | .[1]] | sort}'
+}
+
 # --- The compose model -------------------------------------------------------
 #
 # The applied bundle carries one compose file (ADR-096 D1). It carries `name:`,
@@ -574,25 +615,31 @@ deployed_release_id() {
   jq -r '.releaseId // ""' "${INSTALL_DIR}/${DEPLOYED_FILE}" 2>/dev/null || true
 }
 
-# observed_state_json — the document CI reads: what runs now, what the databases
-# applied, the secret's key set and digest, and the release this host runs.
+# observed_state_json LIVE_ENV_FILE — the document CI reads: what runs now, what
+# the databases applied, the secret's key set, digest and per-key changes, and
+# the release this host runs. LIVE_ENV_FILE is this run's rendering of the
+# secret; the applied side is the install root's `.env`, which only `--apply`
+# writes, so `--observe` reads it and never replaces it.
 observed_state_json() {
-  local services postgres clickhouse keys release_id
+  local live_env="$1" services postgres clickhouse keys release_id changes
   services="$(stack_snapshot_json)"
   postgres="$(postgres_applied_migrations_json)"
   clickhouse="$(clickhouse_applied_versions_json)"
   keys="$(secret_keys_json)" || die "the environment secret is not a JSON object"
   release_id="$(deployed_release_id)"
+  changes="$(secret_value_changes_json "${INSTALL_DIR}/.env" "$live_env")" \
+    || die "could not compare the secret with the one this host applied"
   jq -cn --arg environment "$ENVIRONMENT" --arg releaseId "$release_id" \
     --argjson services "$services" --argjson postgres "$postgres" \
     --argjson clickhouse "$clickhouse" --argjson secretKeys "$keys" \
-    --arg secretDigest "$(secret_digest)" '
+    --arg secretDigest "$(secret_digest)" --argjson secretValueChanges "$changes" '
     {environment: $environment,
      releaseId: $releaseId,
      services: $services,
      migrations: {postgres: {applied: $postgres}, clickhouse: {applied: $clickhouse}},
      secretKeys: $secretKeys,
-     secretDigest: $secretDigest}'
+     secretDigest: $secretDigest,
+     secretValueChanges: $secretValueChanges}'
 }
 
 # --- The release bundle ------------------------------------------------------
