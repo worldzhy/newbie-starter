@@ -8,10 +8,14 @@
 #
 #   env.config.json  environment identity, written once by the operator:
 #                    {"region", "secretId", "appName", "environment", "approvalRequired"}
-#   compose.yml      the applied release bundle: the four members CI archives
+#   compose.yml      the applied release bundle: the five members CI archives
 #   Caddyfile        under releases/<releaseId>/ in the release bucket.
 #   env.keys.json    `--apply` fetches them, verifies the digest, and only then
 #   release.json     replaces the copies at the install root (ADR-098 D5).
+#   runtime-images.json
+#                    name → digest for images no compose row names: the
+#                    containers a row's code creates at run time. `--apply`
+#                    pulls every ref in it (ADR-099 D4).
 #   deployed.json    what runs now: per row the container, the image, when it
 #                    went live and which release put it there; plus environment,
 #                    releaseId, deployedAt, secretDigest — written by `--apply`
@@ -28,8 +32,9 @@ ENV_CONFIG_SCHEMA='{"region": "<aws-region>", "secretId": "<stack>/<env>/env", "
 # `release.json` carries schemaVersion 1 (devbie ADR-098 D1, @devbie/deploy-stack).
 RELEASE_SCHEMA_VERSION=1
 
-# The four bundle members in the byte order `releaseId` hashes them (ADR-098 D1).
-RELEASE_MEMBERS=(Caddyfile compose.yml env.keys.json release.json)
+# The five bundle members in the byte order `releaseId` hashes them (ADR-098 D1,
+# extended to five by ADR-099 D2).
+RELEASE_MEMBERS=(Caddyfile compose.yml env.keys.json release.json runtime-images.json)
 RELEASES_PREFIX="releases"
 
 DEPLOYED_FILE="deployed.json"
@@ -269,6 +274,45 @@ ecr_login() {
     | docker login --username AWS --password-stdin "$registry" >/dev/null 2>&1; then
     echo "WARNING: could not log in to $registry; continuing with the local images" >&2
   fi
+}
+
+# runtime_image_refs DIR — echo the runtime image references the applied release
+# carries, one per line, sorted (ADR-099 D2). An environment whose declaration
+# ships none carries `{}`, so an empty answer is valid; a missing or unreadable
+# file is not, because the caller cannot then tell "none" from "unknown".
+runtime_image_refs() {
+  local file="${1}/runtime-images.json"
+  [ -f "$file" ] || {
+    echo "the applied release carries no runtime-images.json" >&2
+    return 1
+  }
+  jq -e 'type == "object"' "$file" >/dev/null 2>&1 || {
+    echo "runtime-images.json is not a JSON object of name → digest" >&2
+    return 1
+  }
+  jq -r 'to_entries | sort_by(.key)[] | .value' "$file"
+}
+
+# prepull_runtime_images DIR — pull every image the release names for containers
+# that no compose row declares. `$COMPOSE pull` covers rows only, and these are
+# created at run time by a row's code, so without this step the engine is simply
+# missing when the code first needs it (ADR-099 D4). Failure is fatal: the stack
+# keeps running the release that exists now.
+prepull_runtime_images() {
+  local dir="$1" refs ref total=0
+  refs="$(runtime_image_refs "$dir")" \
+    || die "cannot read the release's runtime images; refusing to converge without them"
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    case "$ref" in
+      *@sha256:*) ;;
+      *) die "runtime-images.json carries '${ref}', which is not a digest reference; refusing to pull a tag" ;;
+    esac
+    echo "pulling runtime image ${ref}" >&2
+    docker pull "$ref" >/dev/null || die "could not pull runtime image ${ref}; no container was recreated"
+    total=$((total + 1))
+  done <<<"$refs"
+  echo "runtime images ready: ${total}" >&2
 }
 
 # --- Container inspection ----------------------------------------------------
@@ -811,6 +855,9 @@ print_release_manifest() {
     "images:",
     (if (.images | length) == 0 then "  none"
      else (.images[] | "  \(.service): \(.image)") end),
+    "runtime images:",
+    (if ((.runtimeImages // []) | length) == 0 then "  none"
+     else (.runtimeImages[] | "  \(.name): \(.image)") end),
     "migrations:",
     "  postgres: \(if (.migrations.postgres | length) == 0 then "none" else (.migrations.postgres | join(", ")) end)",
     "  clickhouse: \(if (.migrations.clickhouse | length) == 0 then "none" else (.migrations.clickhouse | join(", ")) end)",
