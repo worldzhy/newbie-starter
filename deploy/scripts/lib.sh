@@ -8,11 +8,14 @@
 #
 #   env.config.json  environment identity, written once by the operator:
 #                    {"region", "secretId", "appName", "environment", "approvalRequired"}
-#   compose.yml      the applied release bundle: the five members CI archives
-#   Caddyfile        under releases/<releaseId>/ in the release bucket.
-#   env.keys.json    `--apply` fetches them, verifies the digest, and only then
-#   release.json     replaces the copies at the install root (ADR-098 D5).
+#   compose.yml      the applied release bundle: the members CI archives under
+#   Caddyfile        releases/<releaseId>/ in the release bucket, listed by the
+#   env.keys.json    bundle's own manifest.json (ADR-101 D3). `--apply` fetches
+#   release.json     the list and what it names, verifies the list's digest and
 #   runtime-images.json
+#                    then every member's, and only then replaces the copies at
+#                    the install root (ADR-098 D5). A member the list adds later
+#                    needs no change here: the set is data, not code.
 #                    name → digest for images no compose row names: the
 #                    containers a row's code creates at run time. `--apply`
 #                    pulls every ref in it (ADR-099 D4).
@@ -32,9 +35,11 @@ ENV_CONFIG_SCHEMA='{"region": "<aws-region>", "secretId": "<stack>/<env>/env", "
 # `release.json` carries schemaVersion 1 (devbie ADR-098 D1, @devbie/deploy-stack).
 RELEASE_SCHEMA_VERSION=1
 
-# The five bundle members in the byte order `releaseId` hashes them (ADR-098 D1,
-# extended to five by ADR-099 D2).
-RELEASE_MEMBERS=(Caddyfile compose.yml env.keys.json release.json runtime-images.json)
+# The member that carries the identity: the file list `releaseId` hashes
+# (ADR-101 D3). Every other member is named by it, so this host never has to
+# know a member set it was not built for.
+BUNDLE_MANIFEST="manifest.json"
+BUNDLE_MANIFEST_SCHEMA_VERSION=2
 RELEASES_PREFIX="releases"
 
 DEPLOYED_FILE="deployed.json"
@@ -689,58 +694,95 @@ observed_state_json() {
 # --- The release bundle ------------------------------------------------------
 #
 # A release is an immutable bundle identified by `releaseId`, the sha256 of the
-# canonical list of its members' `{path, sha256}` pairs (ADR-098 D1). CI writes
-# it to `releases/<releaseId>/` in the release bucket; `--apply` fetches the
-# four members, recomputes the digest and refuses anything else.
+# canonical `manifest.json` it carries (ADR-101 D3). CI writes it to
+# `releases/<releaseId>/` in the release bucket; `--apply` fetches the file list,
+# fetches what the list names, and refuses anything whose bytes do not hash to
+# it. The member set is data, so a release can add a member without new scripts
+# on this host.
 
-# release_id_of_dir DIR — recompute the release id from a bundle's bytes.
-# `jq -S -c` sorts the keys inside each pair, and RELEASE_MEMBERS is already in
-# path byte order, so this reproduces `computeReleaseId` from @devbie/deploy-stack.
+# bundle_members DIR — the paths the bundle's file list names, one per line.
+bundle_members() { jq -r '.files[]?.path' "$1/${BUNDLE_MANIFEST}"; }
+
+# release_id_of_dir DIR — sha256 of the canonical file list (ADR-101 D3). This is
+# exactly `sha256(canonicalJson(manifest))` from @devbie/deploy-stack: `jq -S -c`
+# sorts keys and drops whitespace, and the trailing newline is not content.
 release_id_of_dir() {
-  local dir="$1" members="" member
-  for member in "${RELEASE_MEMBERS[@]}"; do
-    [ -f "${dir}/${member}" ] || return 1
-    members="${members}${member}"$'\t'"$(sha256_file "${dir}/${member}")"$'\n'
-  done
-  printf '%s' "$members" | jq -Rcs '
-      split("\n") | map(select(length > 0) | split("\t") | {path: .[0], sha256: .[1]})' \
-    | jq -S -c . | tr -d '\n' | sha256_text
+  [ -f "$1/${BUNDLE_MANIFEST}" ] || return 1
+  jq -S -c . "$1/${BUNDLE_MANIFEST}" | tr -d '\n' | sha256_text
 }
 
-# fetch_release_bundle RELEASE_ID DEST — copy the four members out of the
-# release bucket. A member that is missing fails the run before anything on
-# this host changes: the fetch is `apply`'s first step (ADR-098 D5).
+# bundle_generation_supported DIR — true when this host's scripts know the file
+# list's format. A `false` here is not a refusal: it means the bundle was
+# assembled by a newer CI than this host, and `--apply` hands the scripts over
+# before verifying (ADR-101 D3).
+bundle_generation_supported() {
+  local schema
+  [ -f "$1/${BUNDLE_MANIFEST}" ] || return 1
+  schema="$(jq -r '.schemaVersion // 0' "$1/${BUNDLE_MANIFEST}" 2>/dev/null || echo 0)"
+  [ "$schema" = "$BUNDLE_MANIFEST_SCHEMA_VERSION" ]
+}
+
+# verify_bundle_members DIR — die unless every member the file list names is
+# present and hashes to what the list claims (ADR-101 D3). One digest per file,
+# so a single edited member is caught by name.
+verify_bundle_members() {
+  local dir="$1" path expected actual
+  while IFS=$'\t' read -r path expected; do
+    [ -n "$path" ] || continue
+    [ -f "${dir}/${path}" ] \
+      || die "the release bundle is incomplete: ${path} is missing"
+    actual="$(sha256_file "${dir}/${path}")"
+    [ "$actual" = "$expected" ] \
+      || die "${path} does not hash to the sha256 its ${BUNDLE_MANIFEST} claims; refusing to apply content nobody approved"
+  done < <(jq -r '.files[]? | [.path, .sha256] | @tsv' "${dir}/${BUNDLE_MANIFEST}")
+}
+
+# fetch_release_bundle RELEASE_ID DEST — copy the file list, then everything it
+# names, out of the release bucket. A member that is missing fails the run before
+# anything on this host changes: the fetch is `apply`'s first step (ADR-098 D5).
 fetch_release_bundle() {
   local release_id="$1" dest="$2" bucket member
   bucket="$(secret_value RELEASE_BUCKET)"
   [ -n "$bucket" ] \
     || die "the environment secret carries no RELEASE_BUCKET; release $release_id cannot be fetched"
-  for member in "${RELEASE_MEMBERS[@]}"; do
+  aws --region "$AWS_REGION" s3 cp --only-show-errors \
+    "s3://${bucket}/${RELEASES_PREFIX}/${release_id}/${BUNDLE_MANIFEST}" "${dest}/${BUNDLE_MANIFEST}" >/dev/null \
+    || die "could not fetch ${BUNDLE_MANIFEST} of release $release_id from s3://${bucket}/${RELEASES_PREFIX}/${release_id}/; the stack is untouched"
+  while IFS= read -r member; do
+    [ -n "$member" ] || continue
     aws --region "$AWS_REGION" s3 cp --only-show-errors \
       "s3://${bucket}/${RELEASES_PREFIX}/${release_id}/${member}" "${dest}/${member}" >/dev/null \
       || die "could not fetch ${member} of release $release_id from s3://${bucket}/${RELEASES_PREFIX}/${release_id}/; the stack is untouched"
-  done
+  done < <(bundle_members "$dest") || die "could not read the file list of release $release_id"
 }
 
-# validate_release_bundle RELEASE_ID DIR — the three identity refusals
-# (ADR-098 D4): the schema version this instance reads, the digest the bytes
-# hash to, and the environment they were assembled for. Echoes nothing.
+# validate_release_bundle RELEASE_ID DIR — the identity refusals (ADR-098 D4,
+# ADR-101 D3): the schema version this host reads, the digest the file list
+# hashes to, every member's own digest, and the environment the release was
+# assembled for. Echoes nothing.
 validate_release_bundle() {
   local release_id="$1" dir="$2" schema actual release_environment
   case "$release_id" in
     '' | *[!0-9a-f]*) die "invalid release id: $release_id (expected 64 lowercase hex characters)" ;;
   esac
   [ "${#release_id}" -eq 64 ] || die "invalid release id: $release_id (expected 64 lowercase hex characters)"
+  [ -f "${dir}/${BUNDLE_MANIFEST}" ] \
+    || die "release $release_id carries no ${BUNDLE_MANIFEST}; refusing to apply a bundle that cannot be verified"
+  schema="$(jq -r '.schemaVersion // 0' "${dir}/${BUNDLE_MANIFEST}" 2>/dev/null)" \
+    || die "${BUNDLE_MANIFEST} of $release_id is not valid JSON"
+  [ "$schema" = "$BUNDLE_MANIFEST_SCHEMA_VERSION" ] \
+    || die "release $release_id carries manifest schemaVersion $schema; this host reads $BUNDLE_MANIFEST_SCHEMA_VERSION (reason: host-generation)"
+  actual="$(release_id_of_dir "$dir")" \
+    || die "release $release_id carries no readable ${BUNDLE_MANIFEST}"
+  [ "$actual" = "$release_id" ] \
+    || die "the file list fetched for $release_id hashes to $actual; refusing to apply content nobody approved"
+  verify_bundle_members "$dir"
   [ -f "${dir}/release.json" ] \
     || die "release $release_id carries no release.json; refusing to apply a bundle that cannot be verified"
   schema="$(jq -r '.schemaVersion // 0' "${dir}/release.json" 2>/dev/null)" \
     || die "release.json of $release_id is not valid JSON"
   [ "$schema" = "$RELEASE_SCHEMA_VERSION" ] \
     || die "release $release_id carries schemaVersion $schema; this instance reads $RELEASE_SCHEMA_VERSION"
-  actual="$(release_id_of_dir "$dir")" \
-    || die "release $release_id is incomplete: one of ${RELEASE_MEMBERS[*]} is missing"
-  [ "$actual" = "$release_id" ] \
-    || die "the bundle fetched for $release_id hashes to $actual; refusing to apply content nobody approved"
   release_environment="$(jq -r '.environment // ""' "${dir}/release.json")"
   [ "$release_environment" = "$ENVIRONMENT" ] \
     || die "release $release_id was assembled for '${release_environment:-no environment}', this instance is $ENVIRONMENT"
@@ -789,18 +831,76 @@ verify_env_keys_complete() {
 }
 
 # land_release_bundle DIR — replace the install root's artifacts with the
-# bundle's members. Staged first, then moved into place, so no reader ever sees
-# half a release; `--apply` is the only caller (ADR-098 D3/D5).
+# bundle's members (the file list plus everything it names). Staged first, then
+# moved into place, so no reader ever sees half a release; `--apply` is the only
+# caller (ADR-098 D3/D5).
 land_release_bundle() {
-  local dir="$1" member
-  for member in "${RELEASE_MEMBERS[@]}"; do
+  local dir="$1" member members=()
+  while IFS= read -r member; do
+    [ -n "$member" ] || continue
+    members+=("$member")
+  done < <(bundle_members "$dir")
+  members+=("$BUNDLE_MANIFEST")
+  for member in "${members[@]}"; do
     cp "${dir}/${member}" "${INSTALL_DIR}/.${member}.release" \
       || die "could not stage ${member} at the install root"
   done
-  for member in "${RELEASE_MEMBERS[@]}"; do
+  for member in "${members[@]}"; do
     mv -f "${INSTALL_DIR}/.${member}.release" "${INSTALL_DIR}/${member}" \
       || die "could not replace ${member} at the install root"
   done
+}
+
+# hand_over_host_scripts RELEASE_ID — carry this host's scripts to the
+# generation the release expects, then re-exec the apply (ADR-101 D3).
+#
+# A host whose scripts predate the bundle cannot verify it, and refreshing them
+# from inside the bundle would execute content the bundle has not authorized
+# yet. The scripts therefore travel on a channel the host already trusts for
+# exactly this question: `/<appName>/<environment>/release-id` says which release
+# to converge to, and the release role — the principal writing it — writes
+# `/<appName>/<environment>/host-scripts` next to it:
+#
+#   {"releaseId": "<bundle this generation belongs to>",
+#    "s3Key": "host-scripts/<releaseId>.tar.gz", "sha256": "<digest of the tarball>"}
+#
+# The record must name the release being applied, and the tarball must hash to
+# the digest the record carries; only then are the scripts installed and the
+# same `--apply` re-executed by the new generation, which verifies the bundle
+# as usual. Nothing about containers has happened at this point.
+hand_over_host_scripts() {
+  local release_id="$1" param record key digest stage tarball bucket member
+  param="/${APP_NAME}/${ENVIRONMENT}/host-scripts"
+  record="$(aws --region "$AWS_REGION" ssm get-parameter --name "$param" \
+    --query 'Parameter.Value' --output text 2>/dev/null || true)"
+  if [ -z "$record" ] || [ "$record" = "None" ]; then
+    die "this host's scripts are older than release $release_id and $param carries no script record (reason: host-generation); replay the transition steps in the runbook, then apply again"
+  fi
+  [ "$(printf '%s' "$record" | jq -r '.releaseId // ""')" = "$release_id" ] \
+    || die "$param records another release than $release_id (reason: host-generation); the transition steps in the runbook are the only way to move this host"
+  key="$(printf '%s' "$record" | jq -r '.s3Key // ""')"
+  digest="$(printf '%s' "$record" | jq -r '.sha256 // ""')"
+  [ -n "$key" ] && [ -n "$digest" ] \
+    || die "$param carries no s3Key/sha256 (reason: host-generation)"
+  bucket="$(secret_value RELEASE_BUCKET)"
+  [ -n "$bucket" ] || die "the environment secret carries no RELEASE_BUCKET"
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/host-scripts.XXXXXX")" \
+    || die "cannot create a temporary directory for the host scripts"
+  tarball="${stage}.tar.gz"
+  aws --region "$AWS_REGION" s3 cp --only-show-errors "s3://${bucket}/${key}" "$tarball" >/dev/null \
+    || die "$param names s3://${bucket}/${key}, which cannot be fetched (reason: host-generation)"
+  [ "$(sha256_file "$tarball")" = "$digest" ] \
+    || die "$key does not hash to the sha256 $param claims; refusing to run scripts nobody authorized"
+  tar -xzf "$tarball" -C "$stage" \
+    || die "$key is not a readable tar.gz (reason: host-generation)"
+  for member in "$stage"/*.sh; do
+    [ -e "$member" ] || continue
+    install -m 0755 "$member" "${INSTALL_DIR}/scripts/$(basename "$member")" \
+      || die "could not install $(basename "$member") into ${INSTALL_DIR}/scripts"
+  done
+  rm -rf "$stage" "$tarball"
+  echo "[$(utc_now)] host scripts handed over from ${key} for release ${release_id}; re-executing the apply" >&2
+  HOST_SCRIPTS_HANDED_OVER=1 exec "${INSTALL_DIR}/scripts/deploy.sh" --apply "$release_id"
 }
 
 # refresh_host_scripts IMAGE — replace the host's own scripts with the ones the

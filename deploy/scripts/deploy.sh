@@ -131,6 +131,15 @@ trap 'rm -rf "$BUNDLE_DIR"' EXIT
 # (R113-01).
 load_env_secret
 fetch_release_bundle "$RELEASE_ID" "$BUNDLE_DIR"
+# A bundle assembled by a newer CI than this host: hand the scripts over from the
+# channel the release role writes, then re-exec, because a host can only verify a
+# format it knows (ADR-101 D3). Nothing about containers has happened yet, and a
+# second pass that still cannot read the list refuses instead of looping.
+if ! bundle_generation_supported "$BUNDLE_DIR"; then
+  [ "${HOST_SCRIPTS_HANDED_OVER:-0}" = 1 ] \
+    && die "release $RELEASE_ID still carries a file list this host cannot read after the handover (reason: host-generation)"
+  hand_over_host_scripts "$RELEASE_ID"
+fi
 validate_release_bundle "$RELEASE_ID" "$BUNDLE_DIR"
 APPROVAL_JSON="$(release_bundle_approval "$BUNDLE_DIR")"
 
