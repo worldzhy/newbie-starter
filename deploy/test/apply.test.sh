@@ -3,7 +3,7 @@
 # ADR-098 D1/D4, ADR-101 D3).
 #
 # The contract under test: a release is an immutable bundle of six members
-# identified by the sha256 of its own `manifest.json` file list, so the instance
+# identified by the sha256 of its own `members.json` file list, so the instance
 # recomputes the same id and then verifies each listed member against its
 # `sha256`; `--apply` refuses a bundle whose list does not hash to the requested
 # id, one missing a listed member, one assembled for another environment, and one
@@ -79,7 +79,7 @@ write_file_list() {
     done
   ) | jq -Rcs '
       split("\n") | map(select(length > 0) | split("\t")) | sort_by(.[0])
-      | {schemaVersion: 2, files: map({path: .[0], sha256: .[1]})}' >"$dir/manifest.json"
+      | {schemaVersion: 2, files: map({path: .[0], sha256: .[1]})}' >"$dir/members.json"
 }
 
 make_bundle() {
@@ -124,8 +124,8 @@ fi
 
 LIST_EDIT="$TMP/list-edit"
 make_bundle "$LIST_EDIT" >/dev/null
-jq '.files |= .[1:]' "$LIST_EDIT/manifest.json" >"$LIST_EDIT/manifest.json.next"
-mv -f "$LIST_EDIT/manifest.json.next" "$LIST_EDIT/manifest.json"
+jq '.files |= .[1:]' "$LIST_EDIT/members.json" >"$LIST_EDIT/members.json.next"
+mv -f "$LIST_EDIT/members.json.next" "$LIST_EDIT/members.json"
 [ "$(release_id_of_dir "$LIST_EDIT")" != "$RELEASE_ID" ] \
   && ok "an edited file list is a different release" \
   || bad "an edited file list is a different release"
@@ -182,8 +182,8 @@ fi
 # the signal to hand the scripts over (ADR-101 D3).
 OLDER_LIST="$TMP/older-list"
 make_bundle "$OLDER_LIST" >/dev/null
-jq '.schemaVersion = 1' "$OLDER_LIST/manifest.json" >"$OLDER_LIST/manifest.json.next"
-mv -f "$OLDER_LIST/manifest.json.next" "$OLDER_LIST/manifest.json"
+jq '.schemaVersion = 1' "$OLDER_LIST/members.json" >"$OLDER_LIST/members.json.next"
+mv -f "$OLDER_LIST/members.json.next" "$OLDER_LIST/members.json"
 if (bundle_generation_supported "$OLDER_LIST"); then
   bad "a file list from another generation is not supported here"
 else
@@ -483,14 +483,14 @@ handover() {
     ENVIRONMENT=staging
     ENV_SECRET_JSON='{"RELEASE_BUCKET":"bucket"}'
     AWS_REGION=us-east-1
-    HOST_SCRIPTS_HANDED_OVER=0
+    SCRIPTS_INSTALLED_FROM_CHANNEL=0
     FAKE_BUCKET_ROOT="$HANDOVER_HOME/bucket"
     FAKE_PARAM="$1"
     HANDOVER_REEXEC="$TMP/reexec"
     export INSTALL_DIR APP_NAME ENVIRONMENT ENV_SECRET_JSON AWS_REGION FAKE_BUCKET_ROOT FAKE_PARAM HANDOVER_REEXEC
     PATH="$HANDOVER_HOME/bin:$PATH"
     source "$LIB"
-    hand_over_host_scripts "$RELEASE_ID"
+    install_scripts_from_channel "$RELEASE_ID"
   ) >/dev/null 2>&1
 }
 
