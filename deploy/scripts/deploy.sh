@@ -131,6 +131,15 @@ trap 'rm -rf "$BUNDLE_DIR"' EXIT
 # (R113-01).
 load_env_secret
 fetch_release_bundle "$RELEASE_ID" "$BUNDLE_DIR"
+# A bundle assembled by a newer CI than this host: hand the scripts over from the
+# channel the release role writes, then re-exec, because a host can only verify a
+# format it knows (ADR-101 D3). Nothing about containers has happened yet, and a
+# second pass that still cannot read the list refuses instead of looping.
+if ! bundle_generation_supported "$BUNDLE_DIR"; then
+  [ "${SCRIPTS_INSTALLED_FROM_CHANNEL:-0}" = 1 ] \
+    && die "release $RELEASE_ID still carries a file list this host cannot read after the handover (reason: host-generation)"
+  install_scripts_from_channel "$RELEASE_ID"
+fi
 validate_release_bundle "$RELEASE_ID" "$BUNDLE_DIR"
 APPROVAL_JSON="$(release_bundle_approval "$BUNDLE_DIR")"
 
@@ -167,7 +176,7 @@ $COMPOSE pull
 prepull_runtime_images "$INSTALL_DIR"
 # The host's own scripts ship inside that image too, and a release that fixes
 # one must land it here: nothing else writes them after the first bootstrap.
-refresh_host_scripts "$BACKEND_IMAGE"
+install_scripts_from_bundle "$BACKEND_IMAGE"
 verify_migrations_against_image
 
 # How this run relates to what is deployed now: a new release, a replay of the
