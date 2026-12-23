@@ -16,6 +16,11 @@
 #   vars.SECRET_ID_STAGING    the environment secret, e.g. my-app/staging/env
 #   vars.SECRET_ID_PRODUCTION the same for production
 #
+# Host side (not a GitHub setting): every instance the apply may reach carries
+# both `Environment=<staging|production>` and `App=<APP_NAME>`. The apply job
+# targets on both tags, because `Environment` alone is region-wide: with a
+# second application in the same region, one tag value would name two machines.
+#
 # The transport is the framework's, not this file's choice: the host scripts read
 # the environment secret from AWS Secrets Manager, fetch the bundle from
 # `s3://<RELEASE_BUCKET>/releases/<releaseId>/`, and are invoked through SSM
@@ -175,9 +180,17 @@ jobs:
             -e "s|__RELEASE_ID__|$RELEASE_ID|" \
             "$RUNNER_TEMP/apply.sh"
           jq -Rs '{commands: [.]}' "$RUNNER_TEMP/apply.sh" >"$RUNNER_TEMP/ssm-params.json"
+          # Both predicates are required. `Environment` alone is region-wide and
+          # application-blind: a second application's host tagged
+          # `Environment=staging` would receive this command too, and the verdict
+          # read back below would come from whichever invocation listed first.
+          # The host therefore carries `App=<APP_NAME>` as well, and the deploy
+          # role's `ssm:SendCommand` should be conditioned on
+          # `ssm:resourceTag/App` (ADR-105 supplement, 2026-12-24).
           COMMAND_ID="$(aws ssm send-command \
             --region "$AWS_REGION" \
             --targets "Key=tag:Environment,Values=$RELEASE_ENV" \
+            --targets "Key=tag:App,Values=$APP_NAME" \
             --document-name AWS-RunShellScript \
             --comment "release apply $RELEASE_ID" \
             --parameters "file://$RUNNER_TEMP/ssm-params.json" \
@@ -197,7 +210,7 @@ jobs:
             esac
           done
           if [ -z "$INSTANCE" ] || [ "$INSTANCE" = "None" ]; then
-            echo "::error::no instance answered for command $COMMAND_ID; is the host tagged Environment=$RELEASE_ENV?"
+            echo "::error::no instance answered for command $COMMAND_ID; is the host tagged Environment=$RELEASE_ENV and App=$APP_NAME?"
             exit 1
           fi
           aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$COMMAND_ID" \
