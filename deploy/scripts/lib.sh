@@ -1025,13 +1025,18 @@ print_change_lines() {
 
 # deploy_summary_json RELEASE_ID KIND REPORT SECRET_DIGEST — one compact JSON
 # line for the pipeline's chat notification: which release ran, how it relates
-# to the previous one, and the containers it replaced. The full manifest and
-# report stay in the SSM output and the event log.
+# to the previous one, and the containers it replaced. Each entry carries why it
+# was replaced: `image` when its image reference moved, `config` when the same
+# image runs under a new environment or compose model (ADR-103 D7). The host
+# names no change numbers — mapping them to the release's change list is the
+# pipeline's job. The full manifest and report stay in the SSM output and the
+# event log.
 deploy_summary_json() {
   jq -cn --arg releaseId "$1" --arg kind "$2" --argjson report "$3" --arg secretDigest "$4" '
     {releaseId: $releaseId,
      kind: $kind,
-     recreated: [$report[].service],
+     recreated: [$report[] | {service: .service,
+                              cause: (if .from == .to then "config" else "image" end)}],
      secretDigest: $secretDigest}'
 }
 
