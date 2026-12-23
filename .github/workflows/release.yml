@@ -1,0 +1,320 @@
+# The release half of this project's deploy driver (devbie ADR-105).
+#
+# One trigger, two jobs (ADR-105 D7): this file builds, assembles and describes a
+# release; `deploy.yml` calls it and its second job waits for the approval of a
+# GitHub environment. Nothing here writes to the host, so an unapproved release
+# cannot reach a machine.
+#
+# Ownership: `newbie create` ships this file once and the project owns it
+# afterwards (ADR-105 D1/D5). Framework improvements arrive as pull requests;
+# `template update` does not compare it, so changing the wording of the change
+# list below is a local edit, not a cross-repo release.
+#
+# What the project configures before the first run (ADR-105 D3):
+#   vars.APP_NAME               compose project name; also the SSM parameter prefix
+#   vars.SITE_DOMAIN_STAGING    the domain the edge answers for in staging
+#   vars.SITE_DOMAIN_PRODUCTION the same for production
+#   vars.ACME_EMAIL             the ACME account address the edge registers with
+#   vars.ACTIVE_GROUPS          comma-separated activation groups (default: seed)
+#   vars.IMAGE_PLATFORM         build target, must match the host (default: linux/amd64)
+#
+# The environment identity (`deploy/environments/<env>/env.config.json`,
+# ADR-091) is generated from those variables instead of being committed, so the
+# template ships no domain. A project that would rather keep the file in the
+# repository deletes that step and commits the file.
+#
+# Images go to GitHub Container Registry by default (ADR-105 D4): `GITHUB_TOKEN`
+# is enough. A project that pushes to ECR replaces the registry login and the
+# reference prefix in the build loop.
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Target environment (staging or production)
+        required: true
+        type: string
+    outputs:
+      release_id:
+        description: The bundle identity the apply job approves
+        value: ${{ jobs.build.outputs.release_id }}
+      approval_required:
+        description: Whether applying this release needs a human approval
+        value: ${{ jobs.build.outputs.approval_required }}
+      summary:
+        description: The change list this release printed
+        value: ${{ jobs.build.outputs.summary }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PLATFORM: ${{ vars.IMAGE_PLATFORM || 'linux/amd64' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      release_id: ${{ steps.bundle.outputs.release_id }}
+      approval_required: ${{ steps.bundle.outputs.approval_required }}
+      summary: ${{ steps.bundle.outputs.summary }}
+    env:
+      RELEASE_ENV: ${{ inputs.environment }}
+      APP_NAME: ${{ vars.APP_NAME }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to the registry
+        run: printf '%s' "${{ github.token }}" | docker login "$REGISTRY" --username "${{ github.actor }}" --password-stdin
+
+      - name: Write the environment identity
+        run: |
+          set -euo pipefail
+          case "$RELEASE_ENV" in
+            staging) domain="${{ vars.SITE_DOMAIN_STAGING }}" ;;
+            production) domain="${{ vars.SITE_DOMAIN_PRODUCTION }}" ;;
+            *)
+              echo "::error::environment must be staging or production (got: $RELEASE_ENV)"
+              exit 1
+              ;;
+          esac
+          if [ -z "$APP_NAME" ] || [ -z "$domain" ] || [ -z "${{ vars.ACME_EMAIL }}" ]; then
+            echo "::error::set APP_NAME, SITE_DOMAIN_STAGING, SITE_DOMAIN_PRODUCTION and ACME_EMAIL as repository variables (see this file's header)"
+            exit 1
+          fi
+          mkdir -p "deploy/environments/$RELEASE_ENV"
+          jq -n --arg app "$APP_NAME" --arg domain "$domain" --arg email "${{ vars.ACME_EMAIL }}" \
+            --arg groups "${{ vars.ACTIVE_GROUPS || 'seed' }}" \
+            '{appName: $app, siteDomain: $domain, acmeEmail: $email, approvalRequired: true,
+              activeGroups: ($groups | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)))}' \
+            >"deploy/environments/$RELEASE_ENV/env.config.json"
+          cat "deploy/environments/$RELEASE_ENV/env.config.json"
+
+      # The matrix is read, not maintained: the declaration is the one place that
+      # names what runs (ADR-096 D1, ADR-105 D2). An image nothing builds is a
+      # declaration defect, and this step is where it shows up.
+      - name: Read the image sources from the declaration
+        id: sources
+        run: |
+          set -euo pipefail
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { parse } from "yaml";
+            const environment = process.argv[1];
+            const stack = parse(readFileSync("deploy/stack.yml", "utf8"));
+            const cell = (image) =>
+              image && typeof image === "object" && environment in image ? image[environment] : image;
+            const collect = (entries, kind) => {
+              const names = new Set();
+              for (const entry of Object.values(entries ?? {})) {
+                const source = cell(entry?.image) ?? {};
+                if (typeof source[kind] === "string") names.add(source[kind]);
+              }
+              return [...names].sort();
+            };
+            const result = {
+              built: collect(stack.services, "build"),
+              pulled: collect(stack.services, "pull"),
+              runtimeBuilt: collect(stack.runtimeImages, "build"),
+              runtimePulled: collect(stack.runtimeImages, "pull"),
+            };
+            if (result.built.length + result.pulled.length === 0) {
+              console.error("deploy/stack.yml declares no image source for " + environment);
+              process.exit(1);
+            }
+            console.log(JSON.stringify(result));
+          ' "$RELEASE_ENV" >"$RUNNER_TEMP/sources.json"
+          cat "$RUNNER_TEMP/sources.json"
+
+      - name: Build and push the images
+        run: |
+          set -euo pipefail
+          repository="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+          sha="${{ github.sha }}"
+          : >"$RUNNER_TEMP/built.txt"
+          : >"$RUNNER_TEMP/runtime-built.txt"
+          # One reference per build name, pinned by digest: `--metadata-file`
+          # reports the manifest digest of the platform just pushed, which is
+          # what a row pins (ADR-100 D2).
+          build() {
+            local name="$1" out="$2" file="Dockerfile" digest
+            [ -f "Dockerfile.$name" ] && file="Dockerfile.$name"
+            docker buildx build --push --platform "$IMAGE_PLATFORM" --file "$file" \
+              --tag "$REGISTRY/$repository/$name:$sha" \
+              --metadata-file "$RUNNER_TEMP/meta-$name.json" .
+            digest="$(jq -r '."containerimage.digest" // ""' "$RUNNER_TEMP/meta-$name.json")"
+            if [ -z "$digest" ]; then
+              echo "::error::the $name build reported no digest"
+              exit 1
+            fi
+            printf '%s=%s@%s\n' "$name" "$REGISTRY/$repository/$name" "$digest" >>"$out"
+          }
+          for name in $(jq -r '.built[]' "$RUNNER_TEMP/sources.json"); do
+            build "$name" "$RUNNER_TEMP/built.txt"
+          done
+          for name in $(jq -r '.runtimeBuilt[]' "$RUNNER_TEMP/sources.json"); do
+            build "$name" "$RUNNER_TEMP/runtime-built.txt"
+          done
+          cat "$RUNNER_TEMP/built.txt" "$RUNNER_TEMP/runtime-built.txt"
+
+      - name: Assemble the release facts
+        run: |
+          set -euo pipefail
+          : >"$RUNNER_TEMP/pulled.txt"
+          : >"$RUNNER_TEMP/runtime-pulled.txt"
+          # An upstream reference is pinned to the digest the registry serves. Its
+          # version label stays null: the change list prints "no version label",
+          # which is a fact, and reading the label costs a second registry lookup
+          # per image (ADR-104 D1).
+          resolve() {
+            local reference="$1" out="$2" digest
+            digest="$(docker buildx imagetools inspect "$reference" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            case "$digest" in
+              sha256:*) ;;
+              *)
+                echo "::error::could not resolve $reference upstream (got: ${digest:-nothing})"
+                exit 1
+                ;;
+            esac
+            printf '%s\t%s@%s\n' "$reference" "${reference%:*}" "$digest" >>"$out"
+          }
+          for reference in $(jq -r '.pulled[]' "$RUNNER_TEMP/sources.json"); do
+            resolve "$reference" "$RUNNER_TEMP/pulled.txt"
+          done
+          for reference in $(jq -r '.runtimePulled[]' "$RUNNER_TEMP/sources.json"); do
+            resolve "$reference" "$RUNNER_TEMP/runtime-pulled.txt"
+          done
+          # `name=reference` lines and `reference<TAB>pinned` lines become the two
+          # maps the release package carries.
+          built_entries() {
+            jq -R -s 'split("\n") | map(select(length > 0) | capture("^(?<key>[^=]+)=(?<value>.+)$")) | from_entries' "$1"
+          }
+          pulled_entries() {
+            jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {(.[0]): {reference: .[1], version: null}}) | add // {}' "$1"
+          }
+          # Migrations are release facts read from the build context, which is what
+          # the images carry (ADR-098 D8). A repository with no migration
+          # directory ships empty lists rather than failing the release, so the
+          # lookups swallow "nothing there" (the pipe would otherwise poison the
+          # run under `pipefail`).
+          postgres_files() {
+            find prisma/migrations -mindepth 2 -maxdepth 2 -name migration.sql -printf '%h\n' 2>/dev/null || true
+          }
+          clickhouse_files() {
+            ls src/modules/*/clickhouse/migrations/V*__*.sql 2>/dev/null || true
+          }
+          postgres="$(postgres_files | xargs -r -n1 basename | sort | jq -R -s 'split("\n") | map(select(length > 0))')"
+          clickhouse="$(clickhouse_files | xargs -r -n1 basename | sed -E 's/^V([^_]+)__.*$/\1/' | sort -u | jq -R -s 'split("\n") | map(select(length > 0))')"
+          jq -n \
+            --argjson built "$(built_entries "$RUNNER_TEMP/built.txt")" \
+            --argjson pulled "$(pulled_entries "$RUNNER_TEMP/pulled.txt")" \
+            --argjson runtimeBuilt "$(built_entries "$RUNNER_TEMP/runtime-built.txt")" \
+            --argjson runtimePulled "$(pulled_entries "$RUNNER_TEMP/runtime-pulled.txt")" \
+            --argjson postgres "$postgres" --argjson clickhouse "$clickhouse" \
+            '{schemaVersion: 2,
+              images: {built: $built, pulled: $pulled},
+              runtimeImages: {built: $runtimeBuilt, pulled: $runtimePulled},
+              migrations: {postgres: $postgres, clickhouse: $clickhouse}}' \
+            >"$RUNNER_TEMP/release-facts.json"
+          cat "$RUNNER_TEMP/release-facts.json"
+
+      - name: Assemble the bundle
+        id: bundle
+        run: |
+          set -euo pipefail
+          repository="${GITHUB_REPOSITORY#*/}"
+          source_args=()
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            source_args+=(--built-source "${line%%=*}=$repository@$GITHUB_SHA")
+          done < <(cat "$RUNNER_TEMP/built.txt" "$RUNNER_TEMP/runtime-built.txt")
+          out="$(npx --no-install newbie deploy-stack release --env "$RELEASE_ENV" \
+            --release "$RUNNER_TEMP/release-facts.json" "${source_args[@]}")"
+          printf '%s\n' "$out"
+          preview="$(printf '%s\n' "$out" | tail -n 1)"
+          if ! jq -e '.releaseId' <<<"$preview" >/dev/null 2>&1; then
+            echo "::error::deploy-stack release printed no preview JSON; see the output above"
+            exit 1
+          fi
+          printf '%s\n' "$preview" >"$RUNNER_TEMP/preview.json"
+          release_id="$(jq -r '.releaseId' <<<"$preview")"
+          # ADR-103 D8 shape: the identity that moved, then what applying it does.
+          # The wording is this project's; the shape is the framework's.
+          summary="$(jq -r '
+            def kindLabel: {migration:"迁移", image:"镜像", repository:"代码", env:"环境变量", config:"配置"}[.] // .;
+            def side($c): if $c.after != null then $c.after else $c.before end;
+            def version: if . == null then "无版本标签" else . end;
+            def commit: if . == null then "未知" else .[0:7] end;
+            def touched($c):
+              side($c) as $s
+              | if $c.kind == "repository" then ([$s.images[] | .services[]] | unique)
+                elif $c.kind == "env" then []
+                else ($s.services // []) end;
+            def containers($c):
+              touched($c) as $names
+              | if ($names | length) == 0 then "" else "，重建容器 " + ($names | join("、")) end;
+            "变化清单" + "（" + (.changes | length | tostring) + " 项）",
+            (if .coverage.baseline == "none" then "（首次发布：以下条目按新增列出）"
+             elif ([.changes[] | select(.before != null)] | length) == 0 then "（上一份 bundle 未留身份：条目按新增列出）"
+             else empty end),
+            (.changes | to_entries[]
+             | .key as $i | .value as $c
+             | "变化" + ($i + 1 | tostring) + "（" + ($c.kind | kindLabel) + "）: "
+               + (if $c.kind == "repository" then $c.subject + " " + (side($c) | .commit | commit)
+                  elif $c.kind == "image" then $c.subject + " " + (side($c) | .version | version)
+                  elif $c.kind == "migration" then $c.after.engine + " 迁移 " + $c.subject
+                  elif $c.kind == "env" then $c.subject
+                  else $c.subject + "." + ((side($c).field) // "") end),
+               "动作：" + (if $c.kind == "repository" then "重建镜像 " + (side($c).images | map(.name) | join("、"))
+                          elif $c.kind == "migration" then "应用 " + $c.after.engine + " 迁移" + containers($c)
+                          elif $c.kind == "image" then "换用新镜像" + containers($c)
+                          elif $c.kind == "env" then "按新读取方渲染环境变量"
+                          else "改写安装目录的该字段" end))
+          ' <<<"$preview")"
+          {
+            echo "release_id=$release_id"
+            echo "approval_required=$(jq -r '.approvalRequired' <<<"$preview")"
+            echo "summary<<RELEASE_SUMMARY_EOF"
+            printf '%s\n' "$summary"
+            echo "RELEASE_SUMMARY_EOF"
+          } >>"$GITHUB_OUTPUT"
+          printf '%s\n' "$summary" >>"$GITHUB_STEP_SUMMARY"
+          {
+            echo
+            echo "### Approve or not"
+            echo '```json'
+            jq '{releaseId, approvalRequired, changes, coverage}' <<<"$preview"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      # The bundle travels as an artifact, not through the archive the host
+      # reads: publishing it belongs to the approved half (ADR-105 D7). A
+      # directory path uploads its contents, so the apply job downloads it back
+      # into the same directory. The preview is a second artifact because the
+      # two live in different roots.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ inputs.environment }}-${{ steps.bundle.outputs.release_id }}
+          path: deploy/out/${{ inputs.environment }}/${{ steps.bundle.outputs.release_id }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ inputs.environment }}-${{ steps.bundle.outputs.release_id }}
+          path: ${{ runner.temp }}/preview.json
+          if-no-files-found: error
+          retention-days: 30
