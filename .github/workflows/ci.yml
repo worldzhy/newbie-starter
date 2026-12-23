@@ -34,6 +34,49 @@ jobs:
       - name: Install
         run: npm ci --no-audit --no-fund
 
+      # ADR-105 D3: the deploy driver is shell inside YAML, so a syntax error
+      # there is otherwise only found when a release runs. Each workflow is read
+      # as YAML, every `run:` block is extracted and checked with `bash -n`
+      # (`${{ ... }}` is a GitHub expression, never bash). This also proves the
+      # driver stays parseable by the workflow runner.
+      - name: Deploy driver syntax
+        run: |
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+            import { tmpdir } from "node:os";
+            import { join } from "node:path";
+            import { parse } from "yaml";
+
+            const dir = ".github/workflows";
+            const blocks = [];
+            for (const file of readdirSync(dir).filter((name) => name.endsWith(".yml")).sort()) {
+              const workflow = parse(readFileSync(join(dir, file), "utf8"));
+              for (const [job, definition] of Object.entries(workflow.jobs ?? {})) {
+                for (const [index, step] of (definition.steps ?? []).entries()) {
+                  if (typeof step.run !== "string") continue;
+                  blocks.push({ label: file + ":" + job + "[" + index + "] " + (step.name ?? "run"), body: step.run });
+                }
+              }
+            }
+            if (blocks.length === 0) {
+              console.error("no run block was found in " + dir);
+              process.exit(1);
+            }
+            const stage = mkdtempSync(join(tmpdir(), "workflow-run-"));
+            for (const [index, block] of blocks.entries()) {
+              const script = join(stage, "step-" + index + ".sh");
+              writeFileSync(script, block.body.replace(/\$\{\{[^}]*\}\}/g, "github-expression"));
+              try {
+                execFileSync("bash", ["-n", script], { stdio: ["ignore", "pipe", "pipe"] });
+              } catch (error) {
+                console.error(block.label + ": " + (error.stderr?.toString() ?? error.message));
+                process.exit(1);
+              }
+            }
+            console.log(blocks.length + " run block(s) parse as bash");
+          '
+
       - name: Format check
         run: npm run format:check
 

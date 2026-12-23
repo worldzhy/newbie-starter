@@ -1,0 +1,219 @@
+# The deploy entry of this project's driver (devbie ADR-105).
+#
+# One trigger, two jobs: `release` assembles the bundle and prints its change
+# list, `apply` waits for the approval of a GitHub environment and then hands the
+# bundle to the host. The approval reads as a normal GitHub approval prompt, and
+# the approver has the change list in front of them (ADR-105 D7).
+#
+# Ownership: `newbie create` ships this file once and the project owns it
+# afterwards (ADR-105 D1/D5).
+#
+# What the project configures before the first run (ADR-105 D3):
+#   environments      `staging` and `production`, each with required reviewers
+#   secrets.AWS_CI_ROLE_ARN   the role CI assumes to publish and to run the apply
+#   vars.AWS_REGION           the region of the release bucket and the instance
+#   vars.APP_NAME             compose project name (also the SSM parameter prefix)
+#   vars.SECRET_ID_STAGING    the environment secret, e.g. my-app/staging/env
+#   vars.SECRET_ID_PRODUCTION the same for production
+#
+# The transport is the framework's, not this file's choice: the host scripts read
+# the environment secret from AWS Secrets Manager, fetch the bundle from
+# `s3://<RELEASE_BUCKET>/releases/<releaseId>/`, and are invoked through SSM
+# (deploy/scripts/lib.sh, deploy/scripts/deploy.sh; ADR-105 D4). Images come from
+# GitHub Container Registry by default.
+#
+# The install root on the host is `/opt/<APP_NAME>`; a host that installs
+# elsewhere changes INSTALL_ROOT below.
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+
+concurrency:
+  # A release must not be assembled while an approved bundle is being applied.
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # Write, not read: the called release workflow pushes to GHCR and a reusable
+  # workflow can never exceed its caller's grants.
+  packages: write
+  id-token: write
+
+env:
+  REGISTRY: ghcr.io
+  APP_NAME: ${{ vars.APP_NAME }}
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  INSTALL_ROOT: /opt/${{ vars.APP_NAME }}
+
+jobs:
+  release:
+    uses: ./.github/workflows/release.yml
+    with:
+      environment: ${{ inputs.environment }}
+    secrets: inherit
+
+  apply:
+    needs: release
+    # The approval is this job's environment: it must declare required
+    # reviewers, and nothing below runs until one approves (ADR-105 D7).
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RELEASE_ENV: ${{ inputs.environment }}
+      RELEASE_ID: ${{ needs.release.outputs.release_id }}
+    steps:
+      - name: Download the approved bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ inputs.environment }}-${{ needs.release.outputs.release_id }}
+          path: deploy/out/${{ inputs.environment }}/${{ needs.release.outputs.release_id }}
+
+      - name: Download the change list
+        uses: actions/download-artifact@v4
+        with:
+          name: preview-${{ inputs.environment }}-${{ needs.release.outputs.release_id }}
+          path: .
+
+      - name: Show the approved change list
+        run: |
+          set -euo pipefail
+          case "$RELEASE_ID" in
+            *[!0-9a-f]* | "") echo "::error::releaseId must be 64 lowercase hex characters (got: $RELEASE_ID)"; exit 1 ;;
+          esac
+          [ "${#RELEASE_ID}" -eq 64 ] || { echo "::error::releaseId must be 64 characters (got $RELEASE_ID)"; exit 1; }
+          {
+            echo "## Release $RELEASE_ID ($RELEASE_ENV)"
+            echo
+            jq -r '
+              def kindLabel: {migration:"迁移", image:"镜像", repository:"代码", env:"环境变量", config:"配置"}[.] // .;
+              (.changes | to_entries[]
+               | .key as $i | .value as $c
+               | "变化" + ($i + 1 | tostring) + "（" + ($c.kind | kindLabel) + "）: " + $c.subject)
+            ' preview.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Nothing was published to the host before this point: an unapproved
+      # release never reaches the bucket the host reads (ADR-105 D7).
+      - name: Publish the approved bundle
+        env:
+          SECRET_ID: ${{ inputs.environment == 'staging' && vars.SECRET_ID_STAGING || vars.SECRET_ID_PRODUCTION }}
+        run: |
+          set -euo pipefail
+          BUNDLE="deploy/out/$RELEASE_ENV/$RELEASE_ID"
+          [ -f "$BUNDLE/members.json" ] || { echo "::error::$BUNDLE carries no members.json; the artifact is not a bundle"; exit 1; }
+          BUCKET="$(aws secretsmanager get-secret-value --secret-id "$SECRET_ID" \
+            --query SecretString --output text | jq -r '.RELEASE_BUCKET // ""')"
+          if [ -z "$BUCKET" ]; then
+            echo "::error::RELEASE_BUCKET is missing in $SECRET_ID; the host cannot fetch this release"
+            exit 1
+          fi
+          aws s3 cp --recursive "$BUNDLE/" "s3://$BUCKET/releases/$RELEASE_ID/" --only-show-errors
+          echo "published s3://$BUCKET/releases/$RELEASE_ID/"
+          # The host's own scripts belong to the release (ADR-101 D3): a host whose
+          # scripts predate this bundle cannot verify it, and refreshing them
+          # inside --apply would run code the bundle has not authorized yet.
+          IMAGE="$(jq -r '.images[] | select(.service == "backend") | .image' "$BUNDLE/release.json")"
+          if [ -z "$IMAGE" ] || [ "$IMAGE" = "null" ]; then
+            echo "::error::$BUNDLE/release.json names no backend image; the host scripts cannot be packed"
+            exit 1
+          fi
+          printf '%s' "${{ github.token }}" | docker login "$REGISTRY" --username "${{ github.actor }}" --password-stdin
+          docker pull "$IMAGE" >/dev/null
+          STAGE="$(mktemp -d)"
+          CID="$(docker create "$IMAGE" true)"
+          docker cp "$CID:/deploy/scripts/." "$STAGE" >/dev/null
+          docker rm -f "$CID" >/dev/null
+          chmod 0755 "$STAGE"/*.sh
+          tar -czf "$RUNNER_TEMP/host-scripts.tar.gz" -C "$STAGE" .
+          DIGEST="$(sha256sum "$RUNNER_TEMP/host-scripts.tar.gz" | cut -d' ' -f1)"
+          aws s3 cp "$RUNNER_TEMP/host-scripts.tar.gz" "s3://$BUCKET/host-scripts/$RELEASE_ID.tar.gz" --only-show-errors
+          RECORD="$(jq -n --arg releaseId "$RELEASE_ID" --arg s3Key "host-scripts/$RELEASE_ID.tar.gz" --arg sha256 "$DIGEST" \
+            '{releaseId: $releaseId, s3Key: $s3Key, sha256: $sha256}')"
+          printf '%s' "$RECORD" | aws s3 cp - "s3://$BUCKET/host-scripts/$RELEASE_ID.json" --only-show-errors
+          aws ssm put-parameter --region "$AWS_REGION" --name "/$APP_NAME/$RELEASE_ENV/host-scripts" \
+            --type String --overwrite --value "$RECORD" >/dev/null
+          echo "published host scripts for $RELEASE_ID (sha256 $DIGEST)"
+
+      # The bundle is the only source of what executes: the host fetches
+      # `releases/<releaseId>/` itself and verifies its identity before it touches
+      # the install root (ADR-098 D3/D5).
+      - name: Apply the approved release via SSM
+        id: apply
+        run: |
+          set -euo pipefail
+          cat >"$RUNNER_TEMP/apply.sh" <<'SCRIPT'
+          set -euo pipefail
+          if [ ! -x __INSTALL_ROOT__/scripts/deploy.sh ]; then
+            echo "no __INSTALL_ROOT__/scripts/deploy.sh on the host; apply a release with --apply support first"
+            exit 1
+          fi
+          DEPLOY_APPROVED_BY=__APPROVED_BY__ \
+          DEPLOY_APPROVAL_REF=__APPROVAL_REF__ \
+            __INSTALL_ROOT__/scripts/deploy.sh --apply __RELEASE_ID__
+          SCRIPT
+          sed -i \
+            -e "s|__INSTALL_ROOT__|$INSTALL_ROOT|g" \
+            -e "s|__APPROVED_BY__|${{ github.actor }}|" \
+            -e "s|__APPROVAL_REF__|${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|" \
+            -e "s|__RELEASE_ID__|$RELEASE_ID|" \
+            "$RUNNER_TEMP/apply.sh"
+          jq -Rs '{commands: [.]}' "$RUNNER_TEMP/apply.sh" >"$RUNNER_TEMP/ssm-params.json"
+          COMMAND_ID="$(aws ssm send-command \
+            --region "$AWS_REGION" \
+            --targets "Key=tag:Environment,Values=$RELEASE_ENV" \
+            --document-name AWS-RunShellScript \
+            --comment "release apply $RELEASE_ID" \
+            --parameters "file://$RUNNER_TEMP/ssm-params.json" \
+            --query 'Command.CommandId' --output text)"
+          echo "command_id=$COMMAND_ID" >>"$GITHUB_OUTPUT"
+          STATUS="Pending"
+          INSTANCE=""
+          for _ in $(seq 1 120); do
+            INVOCATION="$(aws ssm list-command-invocations --region "$AWS_REGION" --command-id "$COMMAND_ID" \
+              --query 'CommandInvocations[0].[InstanceId,Status]' --output text 2>/dev/null || true)"
+            INSTANCE="$(awk 'NF >= 1 { print $1 }' <<<"$INVOCATION")"
+            STATUS="$(awk 'NF >= 2 { print $2 }' <<<"$INVOCATION")"
+            STATUS="${STATUS:-Pending}"
+            case "$STATUS" in
+              Success | Failed | Cancelled | TimedOut) break ;;
+              *) sleep 10 ;;
+            esac
+          done
+          if [ -z "$INSTANCE" ] || [ "$INSTANCE" = "None" ]; then
+            echo "::error::no instance answered for command $COMMAND_ID; is the host tagged Environment=$RELEASE_ENV?"
+            exit 1
+          fi
+          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$COMMAND_ID" \
+            --instance-id "$INSTANCE" \
+            --query '{Status:Status,ResponseCode:ResponseCode,Output:StandardOutputContent,Error:StandardErrorContent}' \
+            --output json || true
+          # --apply exits non-zero for a refusal as well as a failed convergence;
+          # both are read from the log, not guessed from the exit code.
+          [ "$STATUS" = "Success" ] || { echo "release apply ended as: $STATUS"; exit 1; }
+
+      # The instance cannot order two bundles, so the runner records which one it
+      # should re-apply after a rebuild (ADR-098 D4). Written only after the apply
+      # succeeded, so a failed release never becomes the rebuild target.
+      - name: Record the applied release
+        run: |
+          set -euo pipefail
+          aws ssm put-parameter --region "$AWS_REGION" --name "/$APP_NAME/$RELEASE_ENV/release-id" \
+            --type String --overwrite --value "$RELEASE_ID" >/dev/null
+          echo "/$APP_NAME/$RELEASE_ENV/release-id = $RELEASE_ID"

@@ -9,6 +9,7 @@ This repository is a [newbie](https://github.com/worldzhy/devbie) application (N
 - Manage modules exclusively through the CLI: `npx newbie modules` (interactive) or `npx newbie modules add <module>`.
 - Put business code in `src/application/`; add Prisma models below the framework block in `prisma/schema.prisma`.
 - Pull skeleton updates with `npx newbie template update`, then review with `git diff`.
+- Treat `.github/workflows/release.yml` and `.github/workflows/deploy.yml` as project-owned once shipped: `newbie create` installs them, `template update` never compares them, improvements arrive as PR patches (devbie ADR-105).
 - Verify changes with `npm run build` and `npx newbie doctor`.
 
 ## Don't

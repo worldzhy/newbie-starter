@@ -124,29 +124,6 @@ services:
       retries: 3
       start_period: 40s
 
-  frontend:
-    owner: framework
-    image: { build: frontend }
-    restart: unless-stopped
-    activationGroup: ui
-    env:
-      - PORT
-      - HOSTNAME
-      - HEARTBEAT_ENDPOINT
-      - HEARTBEAT_TOKEN
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "node",
-          "-e",
-          "require('http').get('http://127.0.0.1:3001/',r=>process.exit(r.statusCode<500?0:1)).on('error',()=>process.exit(1))",
-        ]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
-
   caddy:
     owner: framework
     image: { pull: "caddy:2-alpine" }
