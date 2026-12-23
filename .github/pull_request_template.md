@@ -27,5 +27,5 @@
 
 ## Coordination
 
-- [ ] Checked `git log`/`git status` and `PENDING_PUSH.md` for other in-flight work on the same module before starting this change.
-- [ ] Pushed to `origin` right after committing (`git push origin dev`); only left unpushed with a `PENDING_PUSH.md` entry if the push was deliberately deferred.
+- [ ] Checked `git log`/`git status` for other in-flight work on the same module before starting this change.
+- [ ] Pushed to `origin` right after committing (`git push origin dev`).
