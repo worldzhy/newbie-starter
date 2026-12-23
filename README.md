@@ -50,7 +50,7 @@ Business code — `src/application/`, `src/modules/`, your Prisma models outside
 - **Framework-synced** — `scripts/*.sh`, `stack.schema.json`: owned by this template and kept byte-identical in consuming projects via `newbie template update`; never edit them downstream.
 - **Declaration** — `stack.yml` is the only hand-written description of what runs on the host (ADR-096 D1): one row per service, one edge per relation, environment differences as cells. `newbie create` ships a complete, deployable copy once and the host owns it afterwards; framework changes to rows arrive as PR patches.
 - **Scaffold defaults** — `clickhouse/config.d/memory.xml`: copied by `create` but never synced; tune per host.
-- **Not in the template** — `env.template` (secret manifest), `aws/stack.yml` (CloudFormation), `environments/<env>/env.config.json` (environment identity: app name, domain, ACME address, approval requirement, activation groups), and the instance-side `env.config.json` plus the applied bundle (`compose.yml`, `Caddyfile`, `env.keys.json`, `release.json`) are host-owned and live outside the template.
+- **Not in the template** — `env.template` (secret manifest), `aws/stack.yml` (CloudFormation; every instance carries `Environment=<staging|production>` and `App=<APP_NAME>`, the two tags the apply job targets on), `environments/<env>/env.config.json` (environment identity: app name, domain, ACME address, approval requirement, activation groups), and the instance-side `env.config.json` plus the applied bundle (`compose.yml`, `Caddyfile`, `env.keys.json`, `release.json`) are host-owned and live outside the template.
 
 ### Pack in CI, apply one release id (ADR-097, ADR-098)
 
