@@ -187,10 +187,13 @@ jobs:
           # The host therefore carries `App=<APP_NAME>` as well, and the deploy
           # role's `ssm:SendCommand` should be conditioned on
           # `ssm:resourceTag/App` (ADR-105 supplement, 2026-12-24).
+          # Both values go to ONE `--targets` flag. Repeating the flag does not
+          # AND the predicates: the CLI merges the occurrences into a single
+          # target, the last key wins, and the command silently loses the
+          # `Environment` filter (measured 2026-12-24).
           COMMAND_ID="$(aws ssm send-command \
             --region "$AWS_REGION" \
-            --targets "Key=tag:Environment,Values=$RELEASE_ENV" \
-            --targets "Key=tag:App,Values=$APP_NAME" \
+            --targets "Key=tag:Environment,Values=$RELEASE_ENV" "Key=tag:App,Values=$APP_NAME" \
             --document-name AWS-RunShellScript \
             --comment "release apply $RELEASE_ID" \
             --parameters "file://$RUNNER_TEMP/ssm-params.json" \
