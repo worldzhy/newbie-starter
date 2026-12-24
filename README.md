@@ -70,12 +70,13 @@ A virgin instance needs no manual seeding: the apply job sends `deploy/host/inst
 
 ### Private images (ADR-107)
 
-A public repository's GHCR package inherits public visibility, so the host pulls anonymously with no configuration at all. For a private registry, put one of these in the environment secret (`/<app>/<env>/env`):
+A public repository's GHCR package inherits public visibility, so the host pulls anonymously with no configuration at all. For a private registry, put one key in the environment secret (`/<app>/<env>/env`):
 
-- `REGISTRY_USERNAME` + `REGISTRY_TOKEN` — the pair `docker login` uses, for every registry the release names that is not ECR. GitHub's shape is a PAT with `read:packages` (classic) or `Packages: read` (fine-grained); record its expiry in the host runbook.
-- `DOCKER_AUTH_CONFIG` — a complete `~/.docker/config.json` body, which covers several registries at once.
+- `DOCKER_AUTH_CONFIG` — a complete `~/.docker/config.json` body. One value covers every registry the release names, so a release that mixes a private GHCR image with public upstreams needs nothing else. Produce it with `docker login <registry>` on any machine, then `cat ~/.docker/config.json`; for GitHub the credential inside is a PAT with `read:packages` (classic) or `Packages: read` (fine-grained) — record its expiry in the host runbook.
 
-Give both keys or neither: half a pair is refused before the pull, naming the missing key, because "no keys" is the valid public path while one key can only fail later inside `docker login`. Neither key belongs in `deploy/stack.yml`: an `env:` row renders into the containers' environment and would hand the credential to the application. ECR needs nothing here — the instance role's token is used as before.
+There is no second spelling. The plain pair (`REGISTRY_USERNAME` / `REGISTRY_TOKEN`) this decision first carried was dropped on 2026-12-24: one pair has no registry identity, so a mixed release — which is the default stack — made the host try `docker login docker.io` with a GHCR credential and abort before a pull that would have worked. `DOCKER_AUTH_CONFIG` covers that case with docker's own format, and the pull remains the judge of whether an image is private.
+
+Neither key belongs in `deploy/stack.yml`: an `env:` row renders into the containers' environment and would hand the credential to the application. ECR needs nothing here — the instance role's token is used per registry.
 
 ## Built-in monitoring (optional, env-gated)
 

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Behaviour tests for the registry credential dispatch (devbie ADR-107 D1/D5).
+# Behaviour tests for the registry credential path (devbie ADR-107 D1/D5).
 #
-# The contract under test: which credential a pull uses is decided by the image
-# reference and by the shape of the environment secret, never by the host's
-# preference. A release whose images all come from a public package logs in to
-# nothing; a private registry works once the secret carries the pair; half a pair
-# is refused before the pull, naming the missing key; ECR keeps using the
-# instance role; and `DOCKER_AUTH_CONFIG` overrides the pair for every registry.
+# The contract under test: which credential a pull uses is decided by the shape
+# of the environment secret, never by the host's preference. A release with no
+# credential runs anonymously (the public-package path); `DOCKER_AUTH_CONFIG` is
+# written once as docker's own credential file and covers every registry the
+# release names, mixed ones included; a value docker could not read is refused
+# before the pull; ECR keeps using the instance role; and the write survives the
+# transport that runs it, which has no HOME (SSM, measured 2026-12-24).
 #
 # Pure bash + jq: no docker, no AWS, no network.
 set -uo pipefail
@@ -56,13 +57,8 @@ cat >"$TMP/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 case "${1:-}" in
   login)
-    # Record the whole call: the registry is the last argument, the username
-    # follows `--username`.
+    # Record the whole call: the registry is the last argument.
     printf '%s\n' "$*" >>"$DOCKER_LOGIN_LOG"
-    [ "${DOCKER_LOGIN_FAILS:-0}" = "1" ] && exit 1
-    ;;
-  image)
-    [ "${DOCKER_IMAGE_LOCAL:-0}" = "1" ] || exit 1
     ;;
 esac
 exit 0
@@ -86,6 +82,7 @@ chmod +x "$TMP/bin/compose" "$TMP/bin/docker" "$TMP/bin/aws"
 COMPOSE="$TMP/bin/compose"
 COMPOSE_JSON="$TMP/compose.json"
 DOCKER_LOGIN_LOG="$TMP/docker-login.log"
+AUTH_FILE="$HOME/.docker/config.json"
 export COMPOSE COMPOSE_JSON DOCKER_LOGIN_LOG
 
 run_login() {
@@ -100,85 +97,97 @@ run_login() {
 
 login_lines() { [ -f "$DOCKER_LOGIN_LOG" ] && cat "$DOCKER_LOGIN_LOG" || true; }
 reset_login_log() { rm -f "$DOCKER_LOGIN_LOG"; }
+reset_auth_file() { rm -rf "$HOME/.docker"; }
 
-# 1. A public package: no credential in the secret, so nothing is logged in to.
+# 1. A public package: no credential in the secret, so nothing is logged in to
+#    and no credential file is written.
 compose_json "$COMPOSE_JSON" "ghcr.io/acme/app@sha256:aaa"
 reset_login_log
+reset_auth_file
 run_login '{"APP_KEY":"one"}' && ok "a release with no registry credential runs the dispatch" \
   || bad "a release with no registry credential runs the dispatch"
 [ -z "$(login_lines)" ] && ok "a public package logs in to nothing" \
   || bad "a public package logs in to nothing: $(login_lines)"
+[ ! -e "$AUTH_FILE" ] && ok "a public package writes no credential file" \
+  || bad "a public package writes no credential file"
 
-# 2. Half a pair is refused before the pull, and the refusal names the key.
-if run_login '{"REGISTRY_USERNAME":"robot"}'; then
-  bad "a username without a token is refused"
+# 2. A value docker could not read is refused before the pull, and nothing is
+#    written.
+reset_auth_file
+if run_login '{"DOCKER_AUTH_CONFIG":"not-json"}'; then
+  bad "a malformed DOCKER_AUTH_CONFIG is refused"
 else
-  ok "a username without a token is refused"
+  ok "a malformed DOCKER_AUTH_CONFIG is refused"
 fi
-if run_login '{"REGISTRY_TOKEN":"secret"}'; then
-  bad "a token without a username is refused"
-else
-  ok "a token without a username is refused"
-fi
-[ -z "$(login_lines)" ] && ok "a refused pair never reaches docker login" \
-  || bad "a refused pair never reaches docker login: $(login_lines)"
+[ ! -e "$AUTH_FILE" ] && ok "a refused credential writes no file" \
+  || bad "a refused credential writes no file"
 
-# 3. The pair, once complete, logs in to the registry the reference names.
+# 3. The credential file is written verbatim and private, without any
+#    `docker login` call.
 reset_login_log
-run_login '{"REGISTRY_USERNAME":"robot","REGISTRY_TOKEN":"secret"}' \
-  && ok "a complete pair runs the dispatch" || bad "a complete pair runs the dispatch"
-grep -q -- '--username robot --password-stdin ghcr.io' "$DOCKER_LOGIN_LOG" 2>/dev/null \
-  && ok "a complete pair logs in to the image's registry" \
-  || bad "a complete pair logs in to the image's registry: $(login_lines)"
+reset_auth_file
+run_login '{"DOCKER_AUTH_CONFIG":"{\"auths\":{\"ghcr.io\":{\"auth\":\"aaa\"}}}"}' \
+  && ok "DOCKER_AUTH_CONFIG runs the dispatch" || bad "DOCKER_AUTH_CONFIG runs the dispatch"
+[ -z "$(login_lines)" ] && ok "DOCKER_AUTH_CONFIG needs no docker login" \
+  || bad "DOCKER_AUTH_CONFIG needs no docker login: $(login_lines)"
+[ "$(cat "$AUTH_FILE" 2>/dev/null)" = '{"auths":{"ghcr.io":{"auth":"aaa"}}}' ] \
+  && ok "DOCKER_AUTH_CONFIG is written as the credential file" \
+  || bad "DOCKER_AUTH_CONFIG is written as the credential file"
+[ "$(ls -l "$AUTH_FILE" 2>/dev/null | cut -c1-10)" = "-rw-------" ] \
+  && ok "the credential file is private" \
+  || bad "the credential file is private: $(ls -l "$AUTH_FILE" 2>/dev/null | cut -c1-10)"
 
-# 4. ECR is unchanged: the instance role's token, one registry, no pair needed.
+# 4. A release that mixes registries needs one spelling: the file covers both,
+#    so no per-registry login exists to go wrong (the failure this replaced was
+#    `docker login docker.io` with a GHCR credential, measured 2026-12-24).
+compose_json "$COMPOSE_JSON" "ghcr.io/acme/app@sha256:aaa" "quay.io/acme/engine@sha256:bbb" "postgres@sha256:ccc"
+reset_login_log
+reset_auth_file
+run_login '{"DOCKER_AUTH_CONFIG":"{\"auths\":{\"ghcr.io\":{\"auth\":\"aaa\"}}}"}' \
+  && ok "a mixed release runs the dispatch" || bad "a mixed release runs the dispatch"
+[ -z "$(login_lines)" ] && ok "a mixed release logs in to nothing" \
+  || bad "a mixed release logs in to nothing: $(login_lines)"
+[ -f "$AUTH_FILE" ] && ok "a mixed release is served by one credential file" \
+  || bad "a mixed release is served by one credential file"
+
+# 5. ECR is unchanged: the instance role's token, one registry, no file needed.
 compose_json "$COMPOSE_JSON" "123456789012.dkr.ecr.us-east-1.amazonaws.com/app@sha256:aaa"
 reset_login_log
+reset_auth_file
 run_login '{}' && ok "an ECR reference runs the dispatch" || bad "an ECR reference runs the dispatch"
 grep -q -- '--username AWS --password-stdin 123456789012.dkr.ecr.us-east-1.amazonaws.com' "$DOCKER_LOGIN_LOG" 2>/dev/null \
   && ok "an ECR reference uses the instance role" \
   || bad "an ECR reference uses the instance role: $(login_lines)"
 
-# 5. Several registries in one release each get their own decision.
-compose_json "$COMPOSE_JSON" "ghcr.io/acme/app@sha256:aaa" "quay.io/acme/engine@sha256:bbb"
+# 6. ECR next to a non-ECR registry: the derived token and the file coexist.
+compose_json "$COMPOSE_JSON" "123456789012.dkr.ecr.us-east-1.amazonaws.com/app@sha256:aaa" "ghcr.io/acme/app@sha256:bbb"
 reset_login_log
-run_login '{"REGISTRY_USERNAME":"robot","REGISTRY_TOKEN":"secret"}' \
-  && ok "a mixed release runs the dispatch" || bad "a mixed release runs the dispatch"
-[ "$(wc -l <"$DOCKER_LOGIN_LOG" 2>/dev/null | tr -d ' ')" = "2" ] \
-  && ok "a mixed release logs in to each registry once" \
-  || bad "a mixed release logs in to each registry once: $(login_lines)"
+reset_auth_file
+run_login '{"DOCKER_AUTH_CONFIG":"{\"auths\":{\"ghcr.io\":{\"auth\":\"aaa\"}}}"}' \
+  && ok "an ECR-plus-GHCR release runs the dispatch" || bad "an ECR-plus-GHCR release runs the dispatch"
+[ "$(grep -c . "$DOCKER_LOGIN_LOG" 2>/dev/null | tr -d ' ')" = "1" ] \
+  && ok "only the ECR registry logs in" || bad "only the ECR registry logs in: $(login_lines)"
+[ -f "$AUTH_FILE" ] && ok "the non-ECR registry still gets the credential file" \
+  || bad "the non-ECR registry still gets the credential file"
 
-# 6. DOCKER_AUTH_CONFIG overrides the pair and writes one credential file.
-compose_json "$COMPOSE_JSON" "ghcr.io/acme/app@sha256:aaa" "quay.io/acme/engine@sha256:bbb"
+# 7. The write survives a transport with no HOME (SSM's AWS-RunShellScript runs
+#    the apply that way; `set -u` used to abort the whole deploy here).
 reset_login_log
-run_login '{"REGISTRY_USERNAME":"robot","REGISTRY_TOKEN":"secret","DOCKER_AUTH_CONFIG":"{\"auths\":{}}"}'
-[ -z "$(login_lines)" ] && ok "DOCKER_AUTH_CONFIG suppresses docker login" \
-  || bad "DOCKER_AUTH_CONFIG suppresses docker login: $(login_lines)"
-[ "$(cat "$HOME/.docker/config.json" 2>/dev/null)" = '{"auths":{}}' ] \
-  && ok "DOCKER_AUTH_CONFIG is written as the credential file" \
-  || bad "DOCKER_AUTH_CONFIG is written as the credential file"
-[ "$(ls -l "$HOME/.docker/config.json" 2>/dev/null | cut -c1-10)" = "-rw-------" ] \
-  && ok "the credential file is private" \
-  || bad "the credential file is private: $(ls -l "$HOME/.docker/config.json" 2>/dev/null | cut -c1-10)"
-
-# 7. A failed login keeps the run alive only when every image is already local.
-reset_login_log
+REAL_HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"
+rm -rf "${REAL_HOME}/.docker"
 (
-  export PATH="$TMP/bin:$PATH" DOCKER_LOGIN_FAILS=1
-  ENV_SECRET_JSON='{"REGISTRY_USERNAME":"robot","REGISTRY_TOKEN":"secret"}'
+  unset HOME
+  export PATH="$TMP/bin:$PATH"
+  ENV_SECRET_JSON='{"DOCKER_AUTH_CONFIG":"{\"auths\":{\"ghcr.io\":{\"auth\":\"aaa\"}}}"}'
   export ENV_SECRET_JSON
   registry_login
 ) >/dev/null 2>&1 \
-  && bad "a failed login without local images is fatal" || ok "a failed login without local images is fatal"
-
-(
-  export PATH="$TMP/bin:$PATH" DOCKER_LOGIN_FAILS=1 DOCKER_IMAGE_LOCAL=1
-  ENV_SECRET_JSON='{"REGISTRY_USERNAME":"robot","REGISTRY_TOKEN":"secret"}'
-  export ENV_SECRET_JSON
-  registry_login
-) >/dev/null 2>&1 \
-  && ok "a failed login replays when every image is local" \
-  || bad "a failed login replays when every image is local"
+  && ok "a credential file is written without HOME" \
+  || bad "a credential file is written without HOME"
+[ "$(cat "${REAL_HOME}/.docker/config.json" 2>/dev/null)" = '{"auths":{"ghcr.io":{"auth":"aaa"}}}' ] \
+  && ok "the no-HOME write lands in the password entry's home" \
+  || bad "the no-HOME write lands in the password entry's home"
+rm -rf "${REAL_HOME}/.docker"
 
 # 8. A reference without a registry host belongs to Docker Hub.
 [ "$(registry_of_ref "repo/app@sha256:aaa")" = "docker.io" ] \

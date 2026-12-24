@@ -173,9 +173,8 @@ if ! $COMPOSE pull; then
   # A reader cannot tell "the image is private" from "the reference is wrong";
   # say which one is likely when the secret carries no registry credential at
   # all (ADR-107 D2).
-  if [ -z "$(secret_value REGISTRY_USERNAME)" ] && [ -z "$(secret_value REGISTRY_TOKEN)" ] \
-    && [ -z "$(secret_value DOCKER_AUTH_CONFIG)" ]; then
-    echo "NOTE: if these images are private, the environment secret is missing REGISTRY_USERNAME / REGISTRY_TOKEN (ADR-107)" >&2
+  if [ -z "$(secret_value DOCKER_AUTH_CONFIG)" ]; then
+    echo "NOTE: if these images are private, the environment secret is missing DOCKER_AUTH_CONFIG (ADR-107)" >&2
   fi
   die "compose pull failed for release $RELEASE_ID; no container was changed"
 fi

@@ -135,15 +135,11 @@ BUCKET="$(jq -r '.RELEASE_BUCKET // ""' <<<"$SECRET_JSON" 2>/dev/null || true)"
 [ -n "$BUCKET" ] \
   || die "the environment secret $SECRET_ID carries no RELEASE_BUCKET; the release bucket is part of this environment's identity (ADR-098 D1)"
 
-# ADR-107 D5: a private registry needs both keys, and half a pair would fail
-# much later, inside `docker login`, with a message that never names the secret.
-REGISTRY_USERNAME="$(jq -r '.REGISTRY_USERNAME // ""' <<<"$SECRET_JSON" 2>/dev/null || true)"
-REGISTRY_TOKEN="$(jq -r '.REGISTRY_TOKEN // ""' <<<"$SECRET_JSON" 2>/dev/null || true)"
-if [ -n "$REGISTRY_USERNAME" ] && [ -z "$REGISTRY_TOKEN" ]; then
-  die "the environment secret $SECRET_ID sets REGISTRY_USERNAME but not REGISTRY_TOKEN; a private registry needs both (ADR-107 D3)"
-fi
-if [ -z "$REGISTRY_USERNAME" ] && [ -n "$REGISTRY_TOKEN" ]; then
-  die "the environment secret $SECRET_ID sets REGISTRY_TOKEN but not REGISTRY_USERNAME; a private registry needs both (ADR-107 D3)"
+# ADR-107 D1: the only credential a host carries is docker's own file, so a
+# value docker could not read fails here instead of deep inside the pull.
+AUTH_CONFIG="$(jq -r '.DOCKER_AUTH_CONFIG // ""' <<<"$SECRET_JSON" 2>/dev/null || true)"
+if [ -n "$AUTH_CONFIG" ] && ! jq -e 'type == "object"' <<<"$AUTH_CONFIG" >/dev/null 2>&1; then
+  die "the environment secret $SECRET_ID carries a DOCKER_AUTH_CONFIG that is not a JSON object; docker could not read it (ADR-107 D1)"
 fi
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/host-scripts.XXXXXX")" \
