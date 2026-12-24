@@ -6,7 +6,9 @@
 # and identifying a release happen in CI, so no renderer, declaration or
 # difference logic lives here (ADR-097 D3, ADR-098 D1).
 #
-#   env.config.json  environment identity, written once by the operator:
+#   env.config.json  environment identity, written once — by
+#                    `deploy/host/install-host.sh` from the instance tags, or by
+#                    the operator ahead of it (ADR-106 D1):
 #                    {"region", "secretId", "appName", "environment", "approvalRequired"}
 #   compose.yml      the applied release bundle: the members CI archives under
 #   Caddyfile        releases/<releaseId>/ in the release bucket, listed by the
@@ -265,20 +267,89 @@ service_running() {
   $COMPOSE ps --services --status running 2>/dev/null | grep -qx "$1"
 }
 
-# ecr_login — authenticate docker against the registry the release pulls from.
-# The reference itself says where it lives. A failure warns instead of
-# aborting: the images may already be local, and the pull reports the real
-# cause.
-ecr_login() {
-  local ref registry
-  ref="$(desired_images | awk -F'\t' '$2 ~ /\.dkr\.ecr\./ { print $2; exit }')"
-  [ -n "$ref" ] || return 0
-  registry="${ref%@*}"
-  registry="${registry%%/*}"
+# registry_login — authenticate docker against the registries this release pulls
+# from. There are two credential shapes and the shape decides, never the host's
+# preference (ADR-107 D1):
+#
+#   1. `*.dkr.ecr.*`  the instance role's token, derived per registry (unchanged);
+#   2. anything else  the secret's `DOCKER_AUTH_CONFIG`, written once as
+#                     `~/.docker/config.json`; with no such key the pull runs
+#                     anonymously, which is the public-package path — only the
+#                     pull can answer "is this private?".
+#
+# A release that mixes registries needs no second spelling: docker's own
+# credential file covers all of them at once. The static key pair this decision
+# originally carried was dropped (ADR-107 supplement, 2026-12-24) because it
+# forced a per-registry question the template cannot answer — `docker login
+# docker.io` with a GHCR token is a failure the release does not have.
+#
+# Login is not a gate: whatever happens here, `compose pull` is the judge, and
+# `deploy.sh` turns its failure into a message naming this key (ADR-107 D2).
+# The value lives in the environment secret and is never declared in
+# `deploy/stack.yml`: an `env:` row renders into the containers' environment and
+# would hand the credential to the application (D3).
+registry_login() {
+  local ref registry seen=" " auth_config
+  auth_config="$(secret_value DOCKER_AUTH_CONFIG)"
+  while IFS=$'\t' read -r _ ref; do
+    [ -n "$ref" ] || continue
+    registry="$(registry_of_ref "$ref")"
+    case "$seen" in *" ${registry} "*) continue ;; esac
+    seen="${seen}${registry} "
+    case "$registry" in
+      *.dkr.ecr.*) ecr_login_registry "$registry" ;;
+      *)
+        if [ -n "$auth_config" ]; then
+          install_docker_auth_config "$auth_config"
+        fi
+        ;;
+    esac
+  done < <(desired_images)
+}
+
+# registry_of_ref REF — the registry a reference pulls from. A first segment
+# without a dot, a colon or `localhost` is a Docker Hub namespace, not a host.
+registry_of_ref() {
+  local ref="$1" first
+  case "$ref" in
+    */*) first="${ref%%/*}" ;;
+    *) printf '%s' docker.io; return 0 ;;
+  esac
+  case "$first" in
+    *.* | *:* | localhost) printf '%s' "$first" ;;
+    *) printf '%s' docker.io ;;
+  esac
+}
+
+# ecr_login_registry REGISTRY — the one registry an instance role can serve.
+# A failure warns instead of aborting: the images may already be local, and the
+# pull reports the real cause.
+ecr_login_registry() {
+  local registry="$1"
   if ! aws --region "$AWS_REGION" ecr get-login-password 2>/dev/null \
-    | docker login --username AWS --password-stdin "$registry" >/dev/null 2>&1; then
+    | docker login --username AWS --password-stdin "$registry" >/dev/null; then
     echo "WARNING: could not log in to $registry; continuing with the local images" >&2
   fi
+}
+
+# install_docker_auth_config JSON — hand docker the whole credential file the
+# secret carries. One write per run; the file is private because it holds tokens.
+install_docker_auth_config() {
+  local auth_config="$1" home dir
+  [ -z "${DOCKER_AUTH_CONFIG_INSTALLED:-}" ] || return 0
+  printf '%s' "$auth_config" | jq -e 'type == "object"' >/dev/null 2>&1 \
+    || die "the environment secret's DOCKER_AUTH_CONFIG is not a JSON object; refusing to install a credential file docker cannot read (ADR-107 D1)"
+  # SSM's AWS-RunShellScript runs without HOME, and `set -u` would abort the
+  # whole apply there; the password entry answers the same question without
+  # depending on the caller's environment (measured 2026-12-24).
+  home="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
+  [ -n "$home" ] || die "cannot resolve a home directory for DOCKER_AUTH_CONFIG"
+  dir="${home}/.docker"
+  mkdir -p "$dir" || die "could not create $dir for DOCKER_AUTH_CONFIG"
+  (umask 077 && printf '%s' "$auth_config" >"${dir}/config.json") \
+    || die "could not write ${dir}/config.json from DOCKER_AUTH_CONFIG"
+  DOCKER_AUTH_CONFIG_INSTALLED=1
+  echo "docker credentials written to ${dir}/config.json from DOCKER_AUTH_CONFIG" >&2
 }
 
 # runtime_image_refs DIR — echo the runtime image references the applied release

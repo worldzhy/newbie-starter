@@ -1,8 +1,5 @@
-// Smoke test: the template imports cleanly under Node's native test runner.
-// This is the minimum gate — no business logic yet, but the Nest module tree,
-// newbie modules wiring, and Prisma schema must all be resolvable on disk.
-// Expanded host-side tests (service-level, integration, E2E) live in the
-// consumer repo; the template only needs a green baseline.
+// Baseline gate: the template's Nest module tree, module wiring and Prisma
+// schema must resolve without business logic. Host suites live in the consumer.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";

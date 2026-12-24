@@ -78,6 +78,11 @@ jobs:
       RELEASE_ENV: ${{ inputs.environment }}
       RELEASE_ID: ${{ needs.release.outputs.release_id }}
     steps:
+      # The bootstrap payload (`deploy/host/install-host.sh`) travels with this
+      # repository, so the runner needs the worktree (ADR-106 D3).
+      - name: Check out this repository
+        uses: actions/checkout@v7
+
       - name: Download the approved bundle
         uses: actions/download-artifact@v4
         with:
@@ -159,26 +164,28 @@ jobs:
       # The bundle is the only source of what executes: the host fetches
       # `releases/<releaseId>/` itself and verifies its identity before it touches
       # the install root (ADR-098 D3/D5).
-      - name: Apply the approved release via SSM
+      #
+      # The bootstrap script is the payload, not a host-side step (ADR-106 D3).
+      # A virgin instance carries no `/opt/<app>/scripts/deploy.sh`, and the
+      # record the bootstrap reads (`host-scripts`) exists only between the
+      # previous step and this one — a host-side trigger (user data, an operator)
+      # would always run too early to find it. Sending the script here is the one
+      # moment that record is guaranteed to be there; the script installs itself
+      # and the release's scripts before handing over to `--apply`.
+      #
+      # The two approval variables are exported in front of the script instead of
+      # being substituted into it, so the bytes sent are the file in this
+      # repository verbatim.
+      - name: Bootstrap and apply the approved release via SSM
         id: apply
         run: |
           set -euo pipefail
-          cat >"$RUNNER_TEMP/apply.sh" <<'SCRIPT'
-          set -euo pipefail
-          if [ ! -x __INSTALL_ROOT__/scripts/deploy.sh ]; then
-            echo "no __INSTALL_ROOT__/scripts/deploy.sh on the host; apply a release with --apply support first"
-            exit 1
-          fi
-          DEPLOY_APPROVED_BY=__APPROVED_BY__ \
-          DEPLOY_APPROVAL_REF=__APPROVAL_REF__ \
-            __INSTALL_ROOT__/scripts/deploy.sh --apply __RELEASE_ID__
-          SCRIPT
-          sed -i \
-            -e "s|__INSTALL_ROOT__|$INSTALL_ROOT|g" \
-            -e "s|__APPROVED_BY__|${{ github.actor }}|" \
-            -e "s|__APPROVAL_REF__|${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|" \
-            -e "s|__RELEASE_ID__|$RELEASE_ID|" \
-            "$RUNNER_TEMP/apply.sh"
+          [ -f deploy/host/install-host.sh ] || { echo "::error::deploy/host/install-host.sh is missing from this repository; the host cannot be bootstrapped (ADR-106)"; exit 1; }
+          {
+            printf 'export DEPLOY_APPROVED_BY=%q\n' '${{ github.actor }}'
+            printf 'export DEPLOY_APPROVAL_REF=%q\n' '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+            cat deploy/host/install-host.sh
+          } >"$RUNNER_TEMP/apply.sh"
           jq -Rs '{commands: [.]}' "$RUNNER_TEMP/apply.sh" >"$RUNNER_TEMP/ssm-params.json"
           # Both predicates are required. `Environment` alone is region-wide and
           # application-blind: a second application's host tagged
