@@ -50,7 +50,8 @@ Business code — `src/application/`, `src/modules/`, your Prisma models outside
 - **Framework-synced** — `scripts/*.sh`, `stack.schema.json`: owned by this template and kept byte-identical in consuming projects via `newbie template update`; never edit them downstream.
 - **Declaration** — `stack.yml` is the only hand-written description of what runs on the host (ADR-096 D1): one row per service, one edge per relation, environment differences as cells. `newbie create` ships a complete, deployable copy once and the host owns it afterwards; framework changes to rows arrive as PR patches.
 - **Scaffold defaults** — `clickhouse/config.d/memory.xml`: copied by `create` but never synced; tune per host.
-- **Not in the template** — `env.template` (secret manifest), `aws/stack.yml` (CloudFormation; every instance carries `Environment=<staging|production>` and `App=<APP_NAME>`, the two tags the apply job targets on), `environments/<env>/env.config.json` (environment identity: app name, domain, ACME address, approval requirement, activation groups), and the instance-side `env.config.json` plus the applied bundle (`compose.yml`, `Caddyfile`, `env.keys.json`, `release.json`) are host-owned and live outside the template.
+- **Host entry point** — `host/install-host.sh`: shipped once, host-owned (ADR-106). Zero arguments: it reads the identity from the instance's `App` / `Environment` tags, installs the release's host scripts from the `host-scripts` record, writes `env.config.json` when it is absent, and hands over to `deploy.sh --apply`. The apply job sends this file as its SSM payload, so a virgin instance needs no manual seeding; it creates no infrastructure (no instance, IAM, DNS, certificate or docker).
+- **Not in the template** — `env.template` (secret manifest), `aws/stack.yml` (CloudFormation; every instance carries `Environment=<staging|production>` and `App=<APP_NAME>`, the two tags the apply job targets on), `environments/<env>/env.config.json` (environment identity: app name, domain, ACME address, approval requirement, activation groups), and the applied bundle (`compose.yml`, `Caddyfile`, `env.keys.json`, `release.json`) are host-owned and live outside the template. The instance-side `env.config.json` is written by the host entry point unless the operator pre-writes it.
 
 ### Pack in CI, apply one release id (ADR-097, ADR-098)
 
@@ -64,6 +65,17 @@ The instance never renders, never computes a difference and never plans: it hold
 `--apply` refuses three things, all about identity: a bundle that does not hash to the requested id, one assembled for another environment, and one whose approval is missing. "Required" is the stricter of the host's `env.config.json:approvalRequired` and the bundle's `release.json:approvalRequired`, so a bundle can tighten the policy but never relax it; `DEPLOY_APPROVED_BY` plus `DEPLOY_APPROVAL_REF` are the record of who approved what. A refusal writes no event, touches no artifact and changes no container — a refusal is not a release.
 
 The instance's `env.config.json` is the environment identity (`region`, `secretId`, `appName`, `environment`, `approvalRequired`); the environment secret supplies the runtime keys and `RELEASE_BUCKET`. Recovering a host or rolling back is the same verb against another id: `--apply <releaseId>` re-fetches and re-converges exactly what that id names.
+
+A virgin instance needs no manual seeding: the apply job sends `deploy/host/install-host.sh` as its SSM payload, and that script installs the release's scripts and the identity file before handing over to `--apply` (ADR-106). It takes no arguments — `appName` and `environment` come from the `App` / `Environment` tags, `secretId` is `<appName>/<environment>/env`, `region` comes from IMDS, and `approvalRequired` is `true`. A host that wants other values pre-writes `env.config.json`; the file is then never overwritten, and a file whose `environment` disagrees with the tag is refused.
+
+### Private images (ADR-107)
+
+A public repository's GHCR package inherits public visibility, so the host pulls anonymously with no configuration at all. For a private registry, put one of these in the environment secret (`/<app>/<env>/env`):
+
+- `REGISTRY_USERNAME` + `REGISTRY_TOKEN` — the pair `docker login` uses, for every registry the release names that is not ECR. GitHub's shape is a PAT with `read:packages` (classic) or `Packages: read` (fine-grained); record its expiry in the host runbook.
+- `DOCKER_AUTH_CONFIG` — a complete `~/.docker/config.json` body, which covers several registries at once.
+
+Give both keys or neither: half a pair is refused before the pull, naming the missing key, because "no keys" is the valid public path while one key can only fail later inside `docker login`. Neither key belongs in `deploy/stack.yml`: an `env:` row renders into the containers' environment and would hand the credential to the application. ECR needs nothing here — the instance role's token is used as before.
 
 ## Built-in monitoring (optional, env-gated)
 

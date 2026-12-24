@@ -6,7 +6,9 @@
 # and identifying a release happen in CI, so no renderer, declaration or
 # difference logic lives here (ADR-097 D3, ADR-098 D1).
 #
-#   env.config.json  environment identity, written once by the operator:
+#   env.config.json  environment identity, written once — by
+#                    `deploy/host/install-host.sh` from the instance tags, or by
+#                    the operator ahead of it (ADR-106 D1):
 #                    {"region", "secretId", "appName", "environment", "approvalRequired"}
 #   compose.yml      the applied release bundle: the members CI archives under
 #   Caddyfile        releases/<releaseId>/ in the release bucket, listed by the
@@ -265,20 +267,114 @@ service_running() {
   $COMPOSE ps --services --status running 2>/dev/null | grep -qx "$1"
 }
 
-# ecr_login — authenticate docker against the registry the release pulls from.
-# The reference itself says where it lives. A failure warns instead of
-# aborting: the images may already be local, and the pull reports the real
-# cause.
-ecr_login() {
-  local ref registry
-  ref="$(desired_images | awk -F'\t' '$2 ~ /\.dkr\.ecr\./ { print $2; exit }')"
-  [ -n "$ref" ] || return 0
-  registry="${ref%@*}"
-  registry="${registry%%/*}"
+# registry_login — authenticate docker against every registry this release pulls
+# from. Which credential applies is decided by the reference and by the secret's
+# shape, never by the host's preference (ADR-107 D1), and the first match wins:
+#
+#   1. `*.dkr.ecr.*`              the instance role's token (unchanged);
+#   2. the secret carries `DOCKER_AUTH_CONFIG`
+#                                 written to ~/.docker/config.json, which covers
+#                                 every registry (the escape hatch for a release
+#                                 that mixes two);
+#   3. another registry, both keys `docker login` with that pair;
+#   4. another registry, no keys  no login: the public-package path, where only
+#                                 the pull can answer "is this private?";
+#   5. another registry, one key  refuse, naming the missing key.
+#
+# Rule 5 is why the pair is read together: "no keys" is a valid today-state (a
+# public package pulls anonymously), while half a pair never is — it fails much
+# later, inside `docker login` or the pull, with a message that never names the
+# secret. Both keys live in the environment secret and are read here, never
+# declared in `deploy/stack.yml`: an `env:` row renders into the containers'
+# environment and would hand the registry credential to the application (D3).
+registry_login() {
+  local ref registry seen=" " auth_config
+  auth_config="$(secret_value DOCKER_AUTH_CONFIG)"
+  while IFS=$'\t' read -r _ ref; do
+    [ -n "$ref" ] || continue
+    registry="$(registry_of_ref "$ref")"
+    case "$seen" in *" ${registry} "*) continue ;; esac
+    seen="${seen}${registry} "
+    case "$registry" in
+      *.dkr.ecr.*) ecr_login_registry "$registry" ;;
+      *)
+        if [ -n "$auth_config" ]; then
+          install_docker_auth_config "$auth_config"
+        else
+          login_registry_with_pair "$registry"
+        fi
+        ;;
+    esac
+  done < <(desired_images)
+}
+
+# registry_of_ref REF — the registry a reference pulls from. A first segment
+# without a dot, a colon or `localhost` is a Docker Hub namespace, not a host.
+registry_of_ref() {
+  local ref="$1" first
+  case "$ref" in
+    */*) first="${ref%%/*}" ;;
+    *) printf '%s' docker.io; return 0 ;;
+  esac
+  case "$first" in
+    *.* | *:* | localhost) printf '%s' "$first" ;;
+    *) printf '%s' docker.io ;;
+  esac
+}
+
+# ecr_login_registry REGISTRY — the one registry an instance role can serve.
+# A failure warns instead of aborting: the images may already be local, and the
+# pull reports the real cause.
+ecr_login_registry() {
+  local registry="$1"
   if ! aws --region "$AWS_REGION" ecr get-login-password 2>/dev/null \
-    | docker login --username AWS --password-stdin "$registry" >/dev/null 2>&1; then
+    | docker login --username AWS --password-stdin "$registry" >/dev/null; then
     echo "WARNING: could not log in to $registry; continuing with the local images" >&2
   fi
+}
+
+# install_docker_auth_config JSON — hand docker the whole credential file the
+# secret carries. One write per run; the file is private because it holds tokens.
+install_docker_auth_config() {
+  local auth_config="$1" dir="${HOME}/.docker"
+  [ -z "${DOCKER_AUTH_CONFIG_INSTALLED:-}" ] || return 0
+  mkdir -p "$dir" || die "could not create $dir for DOCKER_AUTH_CONFIG"
+  (umask 077 && printf '%s' "$auth_config" >"${dir}/config.json") \
+    || die "could not write ${dir}/config.json from DOCKER_AUTH_CONFIG"
+  DOCKER_AUTH_CONFIG_INSTALLED=1
+  echo "docker credentials written to ${dir}/config.json from DOCKER_AUTH_CONFIG" >&2
+}
+
+# login_registry_with_pair REGISTRY — the static credential pair (D1 rules 3–5).
+login_registry_with_pair() {
+  local registry="$1" user token
+  user="$(secret_value REGISTRY_USERNAME)"
+  token="$(secret_value REGISTRY_TOKEN)"
+  [ -n "$user" ] || [ -n "$token" ] || return 0
+  [ -n "$user" ] \
+    || die "the environment secret sets REGISTRY_TOKEN but not REGISTRY_USERNAME; refusing to pull from $registry with half a credential pair (ADR-107 D1)"
+  [ -n "$token" ] \
+    || die "the environment secret sets REGISTRY_USERNAME but not REGISTRY_TOKEN; refusing to pull from $registry with half a credential pair (ADR-107 D1)"
+  # stderr stays visible: a login that fails has to say why (D2).
+  if printf '%s' "$token" | docker login --username "$user" --password-stdin "$registry" >/dev/null; then
+    return 0
+  fi
+  if all_images_local; then
+    echo "WARNING: could not log in to $registry as $user; continuing with the local images" >&2
+    return 0
+  fi
+  die "could not log in to $registry as $user and not every image this release names is local; the pull would fail (ADR-107 D2)"
+}
+
+# all_images_local — true when every image the release names is already on this
+# host, which is what makes "log in failed, keep going" a valid choice (an
+# offline replay of the release the host already runs).
+all_images_local() {
+  local ref
+  while IFS=$'\t' read -r _ ref; do
+    [ -n "$ref" ] || continue
+    docker image inspect "$ref" >/dev/null 2>&1 || return 1
+  done < <(desired_images)
 }
 
 # runtime_image_refs DIR — echo the runtime image references the applied release

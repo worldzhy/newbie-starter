@@ -166,10 +166,19 @@ print_release_manifest "$BUNDLE_DIR" "$RELEASE_ID"
 BACKEND_IMAGE="$(backend_image)"
 export BACKEND_IMAGE
 [ -n "$BACKEND_IMAGE" ] || die "compose.yml declares no backend image; the migration checks cannot run"
-ecr_login
+registry_login
 # The only image action of any verb: before this line the host may hold no layer
 # of this release, and a failed pull leaves every container untouched (D5).
-$COMPOSE pull
+if ! $COMPOSE pull; then
+  # A reader cannot tell "the image is private" from "the reference is wrong";
+  # say which one is likely when the secret carries no registry credential at
+  # all (ADR-107 D2).
+  if [ -z "$(secret_value REGISTRY_USERNAME)" ] && [ -z "$(secret_value REGISTRY_TOKEN)" ] \
+    && [ -z "$(secret_value DOCKER_AUTH_CONFIG)" ]; then
+    echo "NOTE: if these images are private, the environment secret is missing REGISTRY_USERNAME / REGISTRY_TOKEN (ADR-107)" >&2
+  fi
+  die "compose pull failed for release $RELEASE_ID; no container was changed"
+fi
 # Containers no row declares — the images a row's code creates at run time — are
 # outside `compose pull`, so the bundle names them in `runtime-images.json` and
 # this pulls them too (ADR-099 D4).

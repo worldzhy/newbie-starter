@@ -77,6 +77,16 @@ jobs:
             console.log(blocks.length + " run block(s) parse as bash");
           '
 
+      # The host entry point is shell too, and it is the first thing a virgin
+      # instance runs (ADR-106 D3): a syntax error there would only surface
+      # after an approval, on a machine nobody is logged into.
+      - name: Host entry script syntax
+        run: |
+          for script in deploy/host/*.sh deploy/scripts/*.sh; do
+            bash -n "$script" || exit 1
+          done
+          echo "host and instance scripts parse as bash"
+
       - name: Format check
         run: npm run format:check
 

@@ -25,9 +25,10 @@ REGION="$(TOKEN=$(curl -sf --max-time 60 -X PUT http://169.254.169.254/latest/ap
 
 log() { echo "[provision $(date -Is)] $*"; }
 
-# First-boot runbook (ADR-006 C1): after provisioning, create the environment
-# identity file at INSTALL_DIR before any deploy verb runs — env.config.json
-# (schema: scripts/lib.sh). Deploys never overwrite it.
+# First-boot runbook (ADR-006 C1): the environment identity file at INSTALL_DIR
+# is written once by `deploy/host/install-host.sh` from this instance's `App` /
+# `Environment` tags (ADR-106), or pre-written by the operator when the host
+# wants other values; provisioning and deploys never overwrite it.
 
 # --- Base packages ------------------------------------------------------------
 # AL2023 ships AWS CLI v2 as `awscli-2`; the `aws-cli` name does not exist there,
