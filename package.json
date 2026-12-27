@@ -45,7 +45,7 @@
   "devDependencies": {
     "@devbie/newbie-cli": "^1.37.1",
     "@devbie/style-guide": "^1.8.1",
-    "@nestjs/cli": "^12.0.15",
+    "@nestjs/cli": "^12.1.0",
     "@nestjs/schematics": "^12.0.17",
     "@types/cookie-parser": "^1.4.7",
     "@types/express": "^5.0.6",
