@@ -140,6 +140,10 @@ jobs:
           cat "$RUNNER_TEMP/sources.json"
 
       - name: Build and push the images
+        env:
+          # Fixed build timestamp so the same commit rebuilds the same image
+          # (devbie ADR-109 D2).
+          SOURCE_DATE_EPOCH: 0
         run: |
           set -euo pipefail
           repository="$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
@@ -152,7 +156,9 @@ jobs:
           build() {
             local name="$1" out="$2" file="Dockerfile" digest
             [ -f "Dockerfile.$name" ] && file="Dockerfile.$name"
-            docker buildx build --push --platform "$IMAGE_PLATFORM" --file "$file" \
+            docker buildx build --platform "$IMAGE_PLATFORM" --file "$file" \
+              --output type=registry,rewrite-timestamp=true \
+              --build-arg SOURCE_DATE_EPOCH=0 \
               --tag "$REGISTRY/$repository/$name:$sha" \
               --metadata-file "$RUNNER_TEMP/meta-$name.json" .
             digest="$(jq -r '."containerimage.digest" // ""' "$RUNNER_TEMP/meta-$name.json")"
